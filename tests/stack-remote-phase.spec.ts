@@ -254,6 +254,29 @@ test('cleanup remove apenas o staging com posse comprovada', () => {
   assert.equal(existsSync(absent.stage), true);
 });
 
+test('check executa somente o instalador em modo check e devolve recusa estruturada', () => {
+  const fixture = makeFixture();
+  try {
+    const prepared = run(fixture, 'prepare');
+    assert.equal(prepared.status, 0, prepared.stderr);
+    const runtime = prepared.stdout.trim();
+    mkdirSync(join(runtime, 'scripts'), { recursive: true });
+    writeFileSync(join(runtime, 'scripts', 'stack-install.sh'), [
+      'test "$RELEASE_MODE" = check || exit 99',
+      'printf \'%s\\n\' \'{"ok":false,"blockers":[{"hostPort":8080},{"hostPort":9090}]}\' > "$RELEASE_RESULT"',
+      'exit 1',
+    ].join('\n'));
+    const check = run(fixture, 'check', {
+      RELEASE_REMOTE_RUNTIME: runtime, RELEASE_VERSION: '2026.11.04~rc1',
+      RELEASE_DIGEST: `sha256:${'a'.repeat(64)}`,
+    });
+    assert.equal(check.status, 1, check.stderr);
+    assert.deepEqual(JSON.parse(check.stdout).blockers.map((b: { hostPort: number }) => b.hostPort), [8080, 9090]);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('helper recusa steps e argumentos fora do contrato', () => {
   const fixture = makeFixture();
   for (const args of [['apply'], ['prepare', 'extra'], []]) {

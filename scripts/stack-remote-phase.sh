@@ -120,8 +120,8 @@ check_stage_dir() {
 
 step=${1:-}
 case "$step" in
-  prepare|cleanup) ;;
-  *) usage_error 'step remoto precisa ser prepare ou cleanup' ;;
+  prepare|check|cleanup) ;;
+  *) usage_error 'step remoto precisa ser prepare, check ou cleanup' ;;
 esac
 [ "$#" -eq 1 ] || usage_error "este helper aceita somente o step"
 
@@ -372,6 +372,27 @@ if [ "$got_token" != "$expected_token" ]; then
   echo 'stack-remote-phase: marcador de posse não confere' >&2
   exit 65
 fi
+REMOTE
+)
+check_script="$cleanup_script"$'\n'
+check_script+=$(cat <<'REMOTE'
+runtime=$4
+case "$runtime" in "$stage"/runtime.*) ;; *) exit 65 ;; esac
+[ "${runtime%/*}" = "$stage" ] && [ ! -L "$runtime" ] && [ -d "$runtime" ] || exit 65
+case "${runtime##*/}" in runtime.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) ;; *) exit 65 ;; esac
+[ "$(stat -c '%u:%a' "$runtime")" = "$(id -u):700" ] || exit 65
+result="$stage/check-result.json"
+[ ! -e "$result" ] && [ ! -L "$result" ] || exit 65
+status=0
+RELEASE_MODE=check RELEASE_MANIFEST="$stage/release.yaml" RELEASE_BUNDLE="$stage/bundle" \
+  RELEASE_VERSION="$5" RELEASE_DIGEST="$6" RELEASE_LOCK="$stage/check.lock" RELEASE_RESULT="$result" \
+  RELEASE_STACK_CONFIG_ROOT="${7:-}" bash "$runtime/scripts/stack-install.sh" >&2 || status=$?
+[ -f "$result" ] && [ ! -L "$result" ] || exit 65
+case "$status" in 0|1) cat "$result"; exit "$status" ;; *) exit 65 ;; esac
+REMOTE
+)
+cleanup_script+=$'\n'
+cleanup_script+=$(cat <<'REMOTE'
 rm -rf -- "$stage" || {
   echo 'stack-remote-phase: falha ao remover o staging' >&2
   exit 65
@@ -387,6 +408,10 @@ quote_single() {
 
 if [ "$step" = prepare ]; then
   remote_command="sh -c $(quote_single "$remote_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$payload_arg") $(quote_single "$STAGE_EXEC_TOKEN")"
+elif [ "$step" = check ]; then
+  [[ ${RELEASE_VERSION:-} =~ ^[0-9.~a-zA-Z+-]+$ && ${RELEASE_DIGEST:-} =~ ^sha256:[0-9a-f]{64}$ ]] || usage_error 'versão ou digest do check inválido'
+  [ -n "${RELEASE_REMOTE_RUNTIME:-}" ] || usage_error 'runtime remoto obrigatório'
+  remote_command="sh -c $(quote_single "$check_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$STAGE_EXEC_TOKEN") $(quote_single "$RELEASE_REMOTE_RUNTIME") $(quote_single "$RELEASE_VERSION") $(quote_single "$RELEASE_DIGEST") $(quote_single "${RELEASE_STACK_CONFIG_ROOT:-}")"
 else
   remote_command="sh -c $(quote_single "$cleanup_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$payload_arg")"
 fi
@@ -410,6 +435,10 @@ ssh_options=(
   -i "$TARGET_SSH_IDENTITY"
   -p "$TARGET_SSH_PORT"
 )
+
+if [ "$step" = check ]; then
+  exec ssh "${ssh_options[@]}" -- "$TARGET_SSH_USER@$TARGET_SSH_HOST" "$remote_command" </dev/null
+fi
 
 if [ "$step" = cleanup ]; then
   LC_ALL=C ssh "${ssh_options[@]}" -- \

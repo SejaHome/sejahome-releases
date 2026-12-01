@@ -211,6 +211,7 @@ jobs:
           PARENT_PATH: ${{ inputs.parent }}
           ASSIGNED_IDS: ${{ inputs.assigned-ids }}
           CONFIG_ROOT: ${{ inputs.config-root }}
+          REMOTE_CHECK_HOST: ${{ inputs['target-ssh-host'] }}
           RUNNER_JSON: ${{ inputs.runs-on }}
           TARGET_REF: ${{ inputs.target-ref || github.sha }}
           PLATFORM_REF: ${{ inputs.platform-ref }}
@@ -342,9 +343,11 @@ jobs:
           if [ -n "$CONFIG_ROOT" ]; then
             absolute_path 'config-root' "$CONFIG_ROOT"
             outside_workspace 'config-root' "$CONFIG_ROOT"
-            [ ! -L "$CONFIG_ROOT" ] || fail 'config-root não pode ser symlink'
-            [ -d "$CONFIG_ROOT" ] || fail 'config-root precisa ser diretório existente'
-            [ -r "$CONFIG_ROOT" ] || fail 'config-root precisa ser legível'
+            if [ -z "$REMOTE_CHECK_HOST" ]; then
+              [ ! -L "$CONFIG_ROOT" ] || fail 'config-root não pode ser symlink'
+              [ -d "$CONFIG_ROOT" ] || fail 'config-root precisa ser diretório existente'
+              [ -r "$CONFIG_ROOT" ] || fail 'config-root precisa ser legível'
+            fi
           fi
 
           command -v sha256sum >/dev/null 2>&1 || fail 'sha256sum ausente no runner'
@@ -568,11 +571,11 @@ jobs:
           printf 'stack-deploy: identidade do destino %s@%s:%s confirmada\n' \
             "$TARGET_SSH_USER" "$TARGET_SSH_HOST" "$TARGET_SSH_PORT" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Bloquear check local quando o destino é remoto
-        if: steps.target-identity.outcome == 'success'
-        run: |
-          echo 'O destino SSH foi verificado, mas o check remoto ainda não está integrado.' >&2
-          exit 1
+          [ -n "${RELEASE_RUNNER_LOCK_ROOT:-}" ] || fail 'check remoto exige lock central'
+          for key in TARGET_SSH_HOST TARGET_SSH_PORT TARGET_SSH_USER TARGET_SSH_KNOWN_HOSTS TARGET_SSH_IDENTITY TARGET_SSH_EXPECTED_HOSTNAME; do
+            [[ "${!key}" != *$'\n'* && "${!key}" != *$'\r'* ]] || fail 'entrada SSH inválida'
+            printf '%s=%s\n' "$key" "${!key}" >> "$GITHUB_ENV"
+          done
 
       - name: Adquirir lock persistente do runner
         id: runner-lock
@@ -615,8 +618,50 @@ jobs:
           printf 'acquired=true\n' >> "$GITHUB_OUTPUT"
           printf 'stack-deploy: lock do destino %s adquirido\n' "$destination" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Empacotar runtime temporário
+        if: steps.target-identity.outcome == 'success'
+        env:
+          RELEASE_PACK_SOURCE: ${{ github.workspace }}/.release-platform
+        run: |
+          set -euo pipefail
+          path=$(bash "$RELEASE_PACK_SOURCE/scripts/stack-pack-runtime.sh")
+          printf 'RELEASE_STAGE_RUNTIME=%s\n' "$path" >> "$GITHUB_ENV"
+
+      - name: Enviar pacote e runtime ao destino
+        if: steps.target-identity.outcome == 'success'
+        env:
+          RELEASE_BUNDLE: ${{ inputs.bundle }}
+        run: |
+          set -euo pipefail
+          scripts="$GITHUB_WORKSPACE/.release-platform/scripts"
+          token=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+          printf '::add-mask::%s\n' "$token"
+          path=$(bash "$scripts/stack-stage-remote.sh")
+          printf 'STAGE_REMOTE_DIR=%s\nSTAGE_EXEC_TOKEN=%s\n' "$path" "$token" >> "$GITHUB_ENV"
+
+      - name: Preparar runtime no destino
+        if: steps.target-identity.outcome == 'success'
+        run: |
+          set -euo pipefail
+          sha=$(sha256sum -- "$RELEASE_STAGE_RUNTIME")
+          export RELEASE_RUNTIME_SHA256="${sha%% *}"
+          path=$(bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" prepare)
+          printf 'RELEASE_REMOTE_RUNTIME=%s\n' "$path" >> "$GITHUB_ENV"
+
+      - name: Checar portas no destino remoto
+        id: remote-check
+        if: steps.target-identity.outcome == 'success'
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_DIGEST: ${{ inputs.expected-digest }}
+          RELEASE_STACK_CONFIG_ROOT: ${{ inputs.config-root }}
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" check > "$RELEASE_RESULT"
+
       - name: Check de stacks pelo instalador comum
         id: install
+        if: steps.target-identity.outcome == 'skipped'
         timeout-minutes: 25
         env:
           RELEASE_MODE: check
@@ -632,6 +677,15 @@ jobs:
         run: |
           set -euo pipefail
           bash "$PLATFORM_ROOT/scripts/stack-install.sh"
+
+      - name: Remover runtime e staging temporários
+        if: always() && steps.target-identity.outcome == 'success'
+        run: |
+          set -euo pipefail
+          if [ -n "${RELEASE_STAGE_RUNTIME:-}" ]; then rm -f -- "$RELEASE_STAGE_RUNTIME"; fi
+          if [ -n "${STAGE_REMOTE_DIR:-}" ]; then
+            bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" cleanup
+          fi
 
       # Liberação só pelo dono: roda sempre, mas exige o comprovante do run que
       # adquiriu. Sem aquisição, nada é tentado e órfão não é removido.
@@ -658,7 +712,7 @@ jobs:
         id: report
         if: always()
         env:
-          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          INSTALL_OUTCOME: ${{ steps.remote-check.outcome != 'skipped' && steps.remote-check.outcome || steps.install.outcome }}
           RELEASE_ENV: ${{ inputs.environment }}
           RELEASE_VERSION: ${{ inputs.version }}
           EXPECTED_DIGEST: ${{ inputs.expected-digest }}
