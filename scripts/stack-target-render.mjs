@@ -24,6 +24,15 @@
  *   - o render é devolvido em memória por ID, no formato
  *     `{ "<stack-id>": <compose renderizado> }`, pronto para a integração
  *     posterior gravar fora do repositório sob o lock do host;
+ *   - `planStackTargets` expõe o plano interno por stack (cwd, executável,
+ *     argv base e ambiente efetivo) e `renderStackTargetsWithPlan` devolve o
+ *     mesmo plano que gerou o render, para uma aplicação futura reutilizá-lo
+ *     no mesmo processo sem reler argv nem callback externo;
+ *   - o render acrescenta ao argv base apenas `config --format json`; a
+ *     montagem de cwd, executável, argv e ambiente existe uma única vez;
+ *   - o plano não congela o conteúdo dos arquivos referenciados e carrega o
+ *     ambiente efetivo do processo filho; ele não deve ser logado nem
+ *     serializado, e os arquivos precisam ser revalidados antes de outro uso;
  *   - não aceita render externo: opções desconhecidas são recusadas;
  *   - não coleta portas, não aplica, não escreve arquivo e não faz rede.
  *
@@ -90,6 +99,8 @@ function loadValidator() {
 /**
  * Renderiza todos os stacks declarados, inclusive `enabled: false`.
  *
+ * Mantém a API histórica: devolve apenas o render por ID.
+ *
  * @param {{
  *   manifest: unknown,
  *   root: string,
@@ -101,6 +112,95 @@ function loadValidator() {
  * @returns {Promise<Record<string, object>>} render por ID, na ordem do manifesto.
  */
 export async function renderStackTargets(options) {
+  const { renders } = await renderStackTargetsWithPlan(options);
+  return renders;
+}
+
+/**
+ * Expõe o plano que seria executado, sem rodar o Compose.
+ *
+ * O plano é somente leitura e não congela o conteúdo dos arquivos. Como
+ * `env` é o ambiente efetivo do processo filho, não registre o plano em log.
+ *
+ * @param {{
+ *   manifest: unknown,
+ *   root: string,
+ *   compose?: string,
+ *   profiles?: readonly string[],
+ *   timeoutMs?: number,
+ *   maxOutputBytes?: number,
+ * }} options
+ * @returns {Promise<Readonly<{
+ *   root: string,
+ *   stacks: readonly Readonly<{
+ *     id: string,
+ *     cwd: string,
+ *     executable: string,
+ *     argv: readonly string[],
+ *     env: Readonly<Record<string, string | undefined>>,
+ *   }>[],
+ * }>>}
+ */
+export async function planStackTargets(options) {
+  const { plan } = await buildStackTargetPlan(options);
+  return plan;
+}
+
+/**
+ * Renderiza e devolve, junto, o plano exato usado pelo render.
+ *
+ * Uma aplicação futura pode reutilizar esse mesmo plano no processo atual sem
+ * ler argv ou receber callback externo. O plano não garante o conteúdo dos
+ * arquivos e não deve ser logado.
+ *
+ * @param {{
+ *   manifest: unknown,
+ *   root: string,
+ *   compose?: string,
+ *   profiles?: readonly string[],
+ *   timeoutMs?: number,
+ *   maxOutputBytes?: number,
+ * }} options
+ * @returns {Promise<Readonly<{
+ *   plan: Readonly<{
+ *     root: string,
+ *     stacks: readonly Readonly<{
+ *       id: string,
+ *       cwd: string,
+ *       executable: string,
+ *       argv: readonly string[],
+ *       env: Readonly<Record<string, string | undefined>>,
+ *     }>[],
+ *   }>,
+ *   renders: Record<string, object>,
+ * }>>}
+ */
+export async function renderStackTargetsWithPlan(options) {
+  const { plan, timeoutMs, maxOutputBytes } = await buildStackTargetPlan(options);
+  const renders = await renderStackTargetPlan(plan, { timeoutMs, maxOutputBytes });
+  return Object.freeze({ plan, renders });
+}
+
+/**
+ * Monta uma única vez o plano compartilhado por todas as APIs.
+ *
+ * @param {unknown} options
+ * @returns {Promise<{
+ *   plan: Readonly<{
+ *     root: string,
+ *     stacks: readonly Readonly<{
+ *       id: string,
+ *       cwd: string,
+ *       executable: string,
+ *       argv: readonly string[],
+ *       env: Readonly<Record<string, string | undefined>>,
+ *     }>[],
+ *   }>,
+ *   timeoutMs: number,
+ *   maxOutputBytes: number,
+ * }>}
+ */
+async function buildStackTargetPlan(options) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw new StackTargetRenderError('render-input-invalid', 'opções do render inválidas');
   }
@@ -126,6 +226,7 @@ export async function renderStackTargets(options) {
     64 * 1024 * 1024,
   );
   const rootDir = resolveRoot(root);
+  const env = Object.freeze(buildChildEnv(profileList));
 
   const validator = await loadValidator();
   let validated;
@@ -146,7 +247,7 @@ export async function renderStackTargets(options) {
     seenIds.add(entry.id);
   }
 
-  const renders = {};
+  const stacks = [];
   for (const entry of entries) {
     const composePath = resolveArtifactFile(rootDir, entry.compose, entry.id, 'compose');
     const envPath =
@@ -155,7 +256,7 @@ export async function renderStackTargets(options) {
         : resolveArtifactFile(rootDir, entry.env, entry.id, 'env');
     const project = entry.project ?? entry.id;
 
-    const args = [
+    const argv = [
       'compose',
       '--project-directory',
       rootDir,
@@ -164,18 +265,53 @@ export async function renderStackTargets(options) {
       '-f',
       composePath,
     ];
-    if (envPath !== undefined) args.push('--env-file', envPath);
-    args.push('config', '--format', 'json');
+    if (envPath !== undefined) argv.push('--env-file', envPath);
 
-    const chunk = await runCompose(executable, args, {
-      cwd: rootDir,
-      env: buildChildEnv(profileList),
-      timeoutMs: timeout,
-      maxOutputBytes: maxBytes,
-      id: entry.id,
+    stacks.push(
+      Object.freeze({
+        id: entry.id,
+        cwd: rootDir,
+        executable,
+        argv: Object.freeze(argv),
+        env,
+      }),
+    );
+  }
+
+  const plan = Object.freeze({ root: rootDir, stacks: Object.freeze(stacks) });
+  return { plan, timeoutMs: timeout, maxOutputBytes: maxBytes };
+}
+
+/**
+ * Executa o plano do render. O argv base é copiado e recebe apenas o
+ * subcomando de configuração; cwd, executável e ambiente vêm do plano.
+ *
+ * @param {Readonly<{
+ *   root: string,
+ *   stacks: readonly Readonly<{
+ *     id: string,
+ *     cwd: string,
+ *     executable: string,
+ *     argv: readonly string[],
+ *     env: Readonly<Record<string, string | undefined>>,
+ *   }>[],
+ * }>} plan
+ * @param {{ timeoutMs: number, maxOutputBytes: number }} execution
+ * @returns {Promise<Record<string, object>>}
+ */
+async function renderStackTargetPlan(plan, execution) {
+  const renders = {};
+  for (const target of plan.stacks) {
+    const args = [...target.argv, 'config', '--format', 'json'];
+    const chunk = await runCompose(target.executable, args, {
+      cwd: target.cwd,
+      env: target.env,
+      timeoutMs: execution.timeoutMs,
+      maxOutputBytes: execution.maxOutputBytes,
+      id: target.id,
     });
 
-    Object.defineProperty(renders, entry.id, {
+    Object.defineProperty(renders, target.id, {
       value: chunk,
       enumerable: true,
       writable: false,

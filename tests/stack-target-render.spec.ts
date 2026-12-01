@@ -26,15 +26,33 @@ type RenderErrorShape = Error & {
   readonly exitCode?: number;
 };
 
+type RenderPlanEntry = {
+  readonly id: string;
+  readonly cwd: string;
+  readonly executable: string;
+  readonly argv: readonly string[];
+  readonly env: Readonly<Record<string, string | undefined>>;
+};
+
+type RenderPlan = {
+  readonly root: string;
+  readonly stacks: readonly RenderPlanEntry[];
+};
+
 type RenderModule = {
   readonly renderStackTargets: (
     options: Record<string, unknown>,
   ) => Promise<Record<string, RenderedCompose>>;
+  readonly planStackTargets: (options: Record<string, unknown>) => Promise<RenderPlan>;
+  readonly renderStackTargetsWithPlan: (options: Record<string, unknown>) => Promise<{
+    readonly plan: RenderPlan;
+    readonly renders: Record<string, RenderedCompose>;
+  }>;
   readonly StackTargetRenderError: new (...args: never[]) => RenderErrorShape;
 };
 
 const renderModule = (await import(SCRIPT_URL)) as RenderModule;
-const { renderStackTargets } = renderModule;
+const { planStackTargets, renderStackTargets, renderStackTargetsWithPlan } = renderModule;
 
 type Fixture = {
   readonly dir: string;
@@ -242,6 +260,68 @@ test('renderiza todos os IDs com argv e cwd explícitos, inclusive enabled false
     '--format',
     'json',
   ]);
+});
+
+test('plano compartilhado gera o mesmo argv e resultado do render histórico', async (t) => {
+  const { dir, root } = makeBundle(t, {
+    'stacks/alpha/compose.yaml': 'services: {}\n',
+    'stacks/alpha/app.env': 'COMPOSE_PROFILES=edge\n',
+    'stacks/beta/compose.yaml': 'services: {}\n',
+  });
+  const docker = writeExecutable(dir, 'docker', OK_BODY);
+  const log = join(dir, 'compose.log');
+  withEnv(t, { FAKE_COMPOSE_LOG: log, COMPOSE_PROFILES: 'herdado-nao-usar' });
+
+  const options = {
+    manifest: manifest([
+      {
+        id: 'alpha',
+        compose: 'stacks/alpha/compose.yaml',
+        env: 'stacks/alpha/app.env',
+        project: 'alpha-dev',
+      },
+      {
+        id: 'beta',
+        compose: 'stacks/beta/compose.yaml',
+        enabled: false,
+      },
+    ]),
+    root,
+    compose: docker,
+  };
+
+  const legacy = await renderStackTargets(options);
+  const { plan, renders } = await renderStackTargetsWithPlan(options);
+  const planned = await planStackTargets(options);
+
+  assert.deepEqual(renders, legacy);
+  assert.deepEqual(planned, plan);
+
+  assert.ok(Object.isFrozen(plan));
+  assert.ok(Object.isFrozen(plan.stacks));
+  assert.equal(plan.stacks.length, 2);
+  for (const entry of plan.stacks) {
+    assert.ok(Object.isFrozen(entry));
+    assert.ok(Object.isFrozen(entry.argv));
+    assert.ok(Object.isFrozen(entry.env));
+    assert.equal(entry.cwd, realpathSync(root));
+    assert.equal(entry.executable, docker);
+    assert.equal(entry.env.COMPOSE_PROFILES, undefined);
+  }
+
+  const profiled = await planStackTargets({ ...options, profiles: ['edge', 'debug'] });
+  assert.equal(profiled.stacks[0]?.env.COMPOSE_PROFILES, 'edge,debug');
+
+  const invocations = readInvocations(log);
+  assert.equal(invocations.length, 4);
+  for (const [index, entry] of plan.stacks.entries()) {
+    const legacyInvocation = invocations[index];
+    const renderInvocation = invocations[index + 2];
+    assert.ok(legacyInvocation && renderInvocation);
+    assert.deepEqual(renderInvocation, legacyInvocation);
+    assert.equal(renderInvocation.cwd, entry.cwd);
+    assert.deepEqual([...entry.argv, 'config', '--format', 'json'], renderInvocation.args);
+  }
 });
 
 test('profiles vão apenas como COMPOSE_PROFILES e não são herdados do chamador', async (t) => {
