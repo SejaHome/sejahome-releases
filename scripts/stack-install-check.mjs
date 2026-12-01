@@ -1,34 +1,56 @@
 #!/usr/bin/env node
 /**
- * stack-install-check.mjs — corpo do `mode=check` do instalador de stacks.
+ * stack-install-check.mjs — corpo de `check` e `apply` do instalador de stacks.
  *
  * É chamado por `scripts/stack-install.sh` já sob o lock do host, com o
- * contrato `RELEASE_*` no ambiente. Este arquivo não adquire lock, não aplica,
- * não escreve catálogo e não faz rede; usa as APIs `dist` existentes.
+ * contrato `RELEASE_*` no ambiente. Este arquivo não adquire lock e não faz
+ * rede; usa as APIs `dist` e os helpers `scripts/` existentes.
  *
- * Ordem:
+ * Ordem comum a `check` e `apply`:
  *   1. lê `release/stacks.yaml` e `release.yaml` com os carregadores do produto;
  *   2. confere `RELEASE_VERSION` contra a versão do manifesto;
- *   3. renderiza internamente com `renderStackTargets` (um Compose por stack);
+ *   3. extrai o bundle no pai (`RELEASE_WORK_DIR`) e renderiza internamente com
+ *      as APIs de render;
  *   4. decide a coleta por `preflightStacks` puro sobre inventário vazio: só
  *      coleta quando há publicação de host real ou porta inválida;
  *   5. coleta com `RELEASE_STACK_COLLECTOR` e recusa inventário falho, nunca
  *      presumindo lista vazia;
- *   6. roda o preflight final e grava o resultado JSON em `RELEASE_RESULT`,
- *      com todos os conflitos no mesmo retorno.
+ *   6. roda o preflight final e grava o resultado JSON em `RELEASE_RESULT`.
  *
- * `mode=apply` é recusado (78). Nada é aplicado neste recorte.
+ * Em `apply`, depois do preflight aprovado e ainda antes de qualquer `up`:
+ *   7. lê o catálogo anterior e planeja o merge com os IDs atribuídos
+ *      (`RELEASE_STACK_ASSIGNED_IDS`) — a prova nunca é inferida do manifesto;
+ *   8. renderiza de novo com o mesmo contexto e compara plano e renders; se
+ *      divergir, encerra sem aplicar;
+ *   9. aplica somente os IDs habilitados com `applyStackTargets`, verifica o
+ *      estado final com `verifyStackTargets` e só então grava o catálogo com o
+ *      plano calculado, de forma atômica.
+ *
+ * Limpeza: em `check` a árvore vive dentro do temporário do shell. Em `apply`
+ * a árvore é extraída no pai persistente e não é movida; falha antes de um
+ * `up` possível remove apenas a árvore de staging. A partir do início possível
+ * do `up`, a árvore é retida mesmo em falha. Não há rollback.
+ *
+ * Nada de Compose, ambiente ou inventário bruto entra em log, erro ou
+ * resultado.
  *
  * Códigos de saída: 0 ok; 1 recusa com resultado gravado; 64 uso/ambiente;
- * 69 dependência (módulo `dist`) ausente; 70 falha interna ao gravar; 78
- * `apply` recusado.
+ * 69 dependência (módulo `dist` ou helper) ausente; 70 falha interna ao
+ * gravar.
  */
 
 import { spawnSync } from 'node:child_process';
-import { join, dirname } from 'node:path';
+import { join, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { existsSync } from 'node:fs';
-import { writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 
 const COLLECT_TIMEOUT_MS = 120_000;
 const COLLECT_MAX_BYTES = 4 * 1024 * 1024;
@@ -47,19 +69,66 @@ class DependencyError extends Error {
   }
 }
 
-class ApplyRefusedError extends Error {
-  constructor() {
-    super('mode=apply não implementado neste recorte; nada foi aplicado');
-    this.name = 'ApplyRefusedError';
+/**
+ * Valida o pai persistente usado pelo `apply`. Precisa ser caminho absoluto
+ * real, pertencer ao usuário atual, sem acesso de grupo/outros e gravável.
+ *
+ * @param {string} path
+ */
+function assertPrivateParent(path) {
+  let info;
+  try {
+    info = lstatSync(path);
+  } catch {
+    throw new UsageError('RELEASE_STACK_PARENT não pôde ser inspecionado');
   }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new UsageError('RELEASE_STACK_PARENT precisa ser um diretório real, sem symlink');
+  }
+  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+    throw new UsageError('RELEASE_STACK_PARENT precisa pertencer ao usuário atual');
+  }
+  if ((info.mode & 0o077) !== 0) {
+    throw new UsageError('RELEASE_STACK_PARENT precisa ser privado (sem grupo/outros)');
+  }
+  try {
+    accessSync(path, fsConstants.W_OK);
+  } catch {
+    throw new UsageError('RELEASE_STACK_PARENT precisa ser gravável');
+  }
+}
+
+/**
+ * Lê os IDs atribuídos pelo provisionamento confiável. O manifesto nunca é
+ * usado como prova; só esta entrada explícita alimenta o merge do catálogo.
+ *
+ * @param {string} raw
+ * @returns {readonly string[]}
+ */
+function parseAssignedIds(raw) {
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new UsageError('RELEASE_STACK_ASSIGNED_IDS precisa ser JSON válido');
+  }
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    !value.every((id) => typeof id === 'string' && id.length > 0)
+  ) {
+    throw new UsageError(
+      'RELEASE_STACK_ASSIGNED_IDS precisa ser uma lista não vazia de IDs',
+    );
+  }
+  return Object.freeze([...value]);
 }
 
 /** Lê o contrato de ambiente. O shell já validou a maior parte disto. */
 function readConfig(env) {
   const mode = env.RELEASE_MODE ?? 'check';
-  if (mode === 'apply') throw new ApplyRefusedError();
-  if (mode !== 'check') {
-    throw new UsageError('RELEASE_MODE inválido: use check; apply é recusado');
+  if (mode !== 'check' && mode !== 'apply') {
+    throw new UsageError('RELEASE_MODE inválido: use check ou apply');
   }
 
   const required = [
@@ -75,16 +144,56 @@ function readConfig(env) {
   for (const key of required) {
     if ((env[key] ?? '') === '') throw new UsageError(`${key} é obrigatório`);
   }
-  if ((env.RELEASE_STACK_CATALOG ?? '') !== '') {
-    throw new UsageError('RELEASE_STACK_CATALOG precisa ficar vazio em mode=check');
-  }
   if (env.RELEASE_STACKS) throw new UsageError('manifesto de stacks externo recusado');
   if ((env.RENDER_JSON ?? '') !== '' || (env.DESTINATION_JSON ?? '') !== '') {
     throw new UsageError('render e inventário são internos; JSON externo é recusado');
   }
 
+  const catalog = env.RELEASE_STACK_CATALOG ?? '';
+  const parent = env.RELEASE_STACK_PARENT ?? '';
+  const assignedRaw = env.RELEASE_STACK_ASSIGNED_IDS ?? '';
+
+  if (mode === 'check') {
+    if (catalog !== '') {
+      throw new UsageError('RELEASE_STACK_CATALOG precisa ficar vazio em mode=check');
+    }
+    if (parent !== '') {
+      throw new UsageError('RELEASE_STACK_PARENT só é aceito em mode=apply');
+    }
+    if (assignedRaw !== '') {
+      throw new UsageError('RELEASE_STACK_ASSIGNED_IDS só é aceito em mode=apply');
+    }
+  } else {
+    if (catalog === '') {
+      throw new UsageError('RELEASE_STACK_CATALOG é obrigatório em mode=apply');
+    }
+    if (!isAbsolute(catalog)) {
+      throw new UsageError('RELEASE_STACK_CATALOG precisa ser absoluto');
+    }
+    const workspace = (env.GITHUB_WORKSPACE ?? '').replace(/\/+$/, '');
+    if (workspace !== '' && (catalog === workspace || catalog.startsWith(`${workspace}/`))) {
+      throw new UsageError('RELEASE_STACK_CATALOG precisa ficar fora do workspace');
+    }
+    if (parent === '') {
+      throw new UsageError('RELEASE_STACK_PARENT é obrigatório em mode=apply');
+    }
+    if (!isAbsolute(parent)) {
+      throw new UsageError('RELEASE_STACK_PARENT precisa ser absoluto');
+    }
+    if (workspace !== '' && (parent === workspace || parent.startsWith(`${workspace}/`))) {
+      throw new UsageError('RELEASE_STACK_PARENT precisa ficar fora do workspace');
+    }
+    if (env.RELEASE_WORK_DIR !== parent) {
+      throw new UsageError('RELEASE_WORK_DIR precisa ser o pai persistente em mode=apply');
+    }
+    assertPrivateParent(parent);
+    if (assignedRaw === '') {
+      throw new UsageError('RELEASE_STACK_ASSIGNED_IDS é obrigatório em mode=apply');
+    }
+  }
+
   return {
-    mode: 'check',
+    mode,
     manifestPath: env.RELEASE_MANIFEST,
     workDir: env.RELEASE_WORK_DIR,
     configRoot: env.RELEASE_STACK_CONFIG_ROOT || undefined,
@@ -92,6 +201,8 @@ function readConfig(env) {
     digest: env.RELEASE_DIGEST,
     bundle: env.RELEASE_BUNDLE,
     resultPath: env.RELEASE_RESULT,
+    catalogPath: catalog,
+    assignedIds: mode === 'apply' ? parseAssignedIds(assignedRaw) : Object.freeze([]),
     compose:
       env.RELEASE_STACK_COMPOSE === undefined || env.RELEASE_STACK_COMPOSE === ''
         ? 'docker'
@@ -101,40 +212,49 @@ function readConfig(env) {
 }
 
 /**
- * Carrega as APIs `dist` e o render interno. `dist` precisa existir: o helper
- * não reimplementa validação nem regra de portas.
+ * Carrega as APIs `dist` e os helpers internos. `dist` precisa existir: o
+ * helper não reimplementa validação, render, aplicação, verificação nem
+ * merge de catálogo.
  */
 async function loadApis() {
   let manifest;
   let product;
   let preflight;
   let render;
+  let apply;
+  let verify;
+  let catalog;
   try {
-    [manifest, product, preflight, render] = await Promise.all([
+    [manifest, product, preflight, render, apply, verify, catalog] = await Promise.all([
       import('../dist/src/manifest.js'),
       import('../dist/src/stack-product.js'),
       import('../dist/cli/stack-preflight.js'),
       import('./stack-target-render.mjs'),
+      import('./stack-target-apply.mjs'),
+      import('./stack-target-verify.mjs'),
+      import('./stack-target-catalog.mjs'),
     ]);
   } catch {
-    throw new DependencyError('módulos dist indisponíveis; execute pnpm build');
+    throw new DependencyError('módulos dist ou helpers indisponíveis; execute pnpm build');
   }
 
-  if (
-    typeof manifest.loadManifestFile !== 'function' ||
-    typeof product.loadStackProductFile !== 'function' ||
-    typeof preflight.preflightStacks !== 'function' ||
-    typeof render.renderStackTargets !== 'function'
-  ) {
-    throw new DependencyError('módulos dist incompletos; execute pnpm build');
-  }
-
-  return {
+  const functions = {
     loadManifestFile: manifest.loadManifestFile,
     loadStackProductFile: product.loadStackProductFile,
     preflightStacks: preflight.preflightStacks,
     renderStackTargets: render.renderStackTargets,
+    renderStackTargetsWithPlan: render.renderStackTargetsWithPlan,
+    applyStackTargets: apply.applyStackTargets,
+    verifyStackTargets: verify.verifyStackTargets,
+    planStackCatalogMerge: catalog.planStackCatalogMerge,
+    writeStackCatalogAtomic: catalog.writeStackCatalogAtomic,
   };
+  for (const [name, value] of Object.entries(functions)) {
+    if (typeof value !== 'function') {
+      throw new DependencyError(`módulo dist incompleto (${name}); execute pnpm build`);
+    }
+  }
+  return functions;
 }
 
 function enabledIds(stacks) {
@@ -145,7 +265,7 @@ function refusedResult(config, stacks, refinements) {
   return {
     status: 'refused',
     ok: false,
-    mode: 'check',
+    mode: config.mode,
     version: config.version,
     digest: null,
     stacks: stacks.stacks.map((entry) => entry.id),
@@ -261,15 +381,78 @@ function reportUsage(message) {
   process.stderr.write(`stack-install-check: ${message}\n`);
 }
 
+/**
+ * Lê o catálogo anterior sem alterá-lo. Ausente vira `null`; qualquer outra
+ * falha de leitura é recusa pré-up.
+ *
+ * @param {string} path
+ * @returns {{ ok: true, text: string | null } | { ok: false }}
+ */
+function readCatalogText(path) {
+  try {
+    return { ok: true, text: readFileSync(path, 'utf8') };
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && error.code === 'ENOENT') {
+      return { ok: true, text: null };
+    }
+    return { ok: false };
+  }
+}
+
+/**
+ * Entradas de catálogo somente para os IDs habilitados, apontando para os
+ * arquivos da árvore persistente. `project` só aparece quando declarado.
+ *
+ * @param {Readonly<{ stacks: readonly Readonly<{ id: string, compose: string, env?: string, project?: string }>[] }>} stacks
+ * @param {string} tree
+ * @param {readonly string[]} ids
+ */
+function buildCatalogEntries(stacks, tree, ids, plan) {
+  const byId = new Map(stacks.stacks.map((entry) => [entry.id, entry]));
+  const entries = [];
+  for (const id of ids) {
+    const entry = byId.get(id);
+    if (entry === undefined) continue;
+    entries.push({
+      id,
+      compose: join(tree, entry.compose),
+      ...(entry.env === undefined ? {} : {
+        env: plan.stacks.find((target) => target.id === entry.id).argv.at(-1),
+      }),
+      ...(entry.project === undefined ? {} : { project: entry.project }),
+    });
+  }
+  return entries;
+}
+
+/** Comparação estrutural em memória, sem logar o conteúdo. */
+function stableJson(value) {
+  return JSON.stringify(value);
+}
+
+/**
+ * Erro seguro para o resultado: código e mensagem dos helpers, sem saída bruta.
+ *
+ * @param {unknown} error
+ * @param {string} fallbackCode
+ * @param {string} fallbackMessage
+ */
+function safeError(error, fallbackCode, fallbackMessage) {
+  const code =
+    error !== null && typeof error === 'object' && typeof error.code === 'string'
+      ? error.code
+      : fallbackCode;
+  const message = error instanceof Error && typeof error.message === 'string'
+    ? error.message
+    : fallbackMessage;
+  return { code, message };
+}
+
 async function main(env) {
   let config;
   try {
     config = readConfig(env);
   } catch (error) {
-    if (error instanceof ApplyRefusedError) {
-      reportUsage(error.message);
-      return 78;
-    }
     if (error instanceof UsageError) {
       reportUsage(error.message);
       return 64;
@@ -341,89 +524,233 @@ async function main(env) {
   try {
     ({ tree } = JSON.parse(extraction.stdout));
     if (typeof tree !== 'string' || dirname(tree) !== config.workDir) throw new Error();
-    stacks = api.loadStackProductFile(join(tree, 'release', 'stacks.yaml'));
   } catch {
     return refuseBundle('stack-manifest-invalid', 'manifesto de stacks inválido no bundle verificado');
   }
-  if (existsSync(join(tree, '.env'))) {
-    return refuseBundle('bundle-env-not-allowed', '.env do bundle não é aceito');
-  }
 
-  let rendered;
+  // A árvore já existe. Em `apply` ela é retida depois de um `up` possível;
+  // antes disso, qualquer falha remove somente a árvore de staging.
+  const staged = { applyStarted: false };
   try {
-    rendered = await api.renderStackTargets({
+    try {
+      stacks = api.loadStackProductFile(join(tree, 'release', 'stacks.yaml'));
+    } catch {
+      return refuseBundle('stack-manifest-invalid', 'manifesto de stacks inválido no bundle verificado');
+    }
+    if (existsSync(join(tree, '.env'))) {
+      return refuseBundle('bundle-env-not-allowed', '.env do bundle não é aceito');
+    }
+
+    const renderOptions = {
       manifest: stacks,
       root: tree,
       configRoot: config.configRoot,
       compose: config.compose,
-    });
-  } catch (error) {
-    const code = error !== null && typeof error === 'object' && typeof error.code === 'string'
-      ? error.code
-      : 'render-failed';
-    const message = error instanceof Error ? error.message : 'render interno falhou';
-    const payload = refusedResult(config, stacks, {
-      reason: 'render-failed',
-      blockers: [simpleBlocker(code, message)],
-    });
-    if (!writeResult(config.resultPath, payload)) return 70;
-    reportRefusal(payload.blockers);
-    return 1;
-  }
+    };
 
-  const renderedList = Object.entries(rendered).map(([id, compose]) => ({ id, compose }));
-  const base = {
-    stacks,
-    release,
-    expectedDigest: config.digest,
-    rendered: renderedList,
-  };
-
-  // Sondagem pura: publica porta de host real ou tem porta inválida?
-  const dry = api.preflightStacks({ ...base, destination: [] });
-  const needsCollection =
-    dry.publications.length > 0 || dry.blockers.some((blocker) => blocker.port !== undefined);
-
-  let destination = [];
-  if (needsCollection) {
-    const collected = collect(config);
-    if (!collected.ok) {
+    let rendered;
+    let renderedPlan = null;
+    try {
+      if (config.mode === 'apply') {
+        const pair = await api.renderStackTargetsWithPlan(renderOptions);
+        rendered = pair.renders;
+        renderedPlan = pair.plan;
+      } else {
+        rendered = await api.renderStackTargets(renderOptions);
+      }
+    } catch (error) {
+      const safe = safeError(error, 'render-failed', 'render interno falhou');
       const payload = refusedResult(config, stacks, {
-        reason: 'collect-failed',
-        blockers: [simpleBlocker('collect-failed', collected.message)],
+        reason: 'render-failed',
+        blockers: [simpleBlocker(safe.code, safe.message)],
       });
       if (!writeResult(config.resultPath, payload)) return 70;
       reportRefusal(payload.blockers);
       return 1;
     }
-    destination = collected.entries;
-  }
 
-  const final = api.preflightStacks({ ...base, destination });
-  const payload = {
-    status: final.ok ? 'ok' : 'refused',
-    ok: final.ok,
-    mode: 'check',
-    version: config.version,
-    digest: final.digest,
-    stacks: [...final.stacks],
-    enabled: enabledIds(stacks),
-    publications: final.publications.length,
-    catalog: '',
-    ...(final.ok
-      ? {}
-      : { reason: 'preflight-refused', blockers: mapBlockers(final.blockers, destination) }),
-  };
+    const renderedList = Object.entries(rendered).map(([id, compose]) => ({ id, compose }));
+    const base = {
+      stacks,
+      release,
+      expectedDigest: config.digest,
+      rendered: renderedList,
+    };
 
-  if (!writeResult(config.resultPath, payload)) {
-    process.stderr.write('stack-install-check: falha ao gravar o resultado\n');
-    return 70;
+    // Sondagem pura: publica porta de host real ou tem porta inválida?
+    const dry = api.preflightStacks({ ...base, destination: [] });
+    const needsCollection =
+      dry.publications.length > 0 || dry.blockers.some((blocker) => blocker.port !== undefined);
+
+    let destination = [];
+    if (needsCollection) {
+      const collected = collect(config);
+      if (!collected.ok) {
+        const payload = refusedResult(config, stacks, {
+          reason: 'collect-failed',
+          blockers: [simpleBlocker('collect-failed', collected.message)],
+        });
+        if (!writeResult(config.resultPath, payload)) return 70;
+        reportRefusal(payload.blockers);
+        return 1;
+      }
+      destination = collected.entries;
+    }
+
+    const final = api.preflightStacks({ ...base, destination });
+    if (!final.ok) {
+      const payload = {
+        status: 'refused',
+        ok: false,
+        mode: config.mode,
+        version: config.version,
+        digest: final.digest,
+        stacks: [...final.stacks],
+        enabled: enabledIds(stacks),
+        publications: final.publications.length,
+        catalog: '',
+        reason: 'preflight-refused',
+        blockers: mapBlockers(final.blockers, destination),
+      };
+      if (!writeResult(config.resultPath, payload)) return 70;
+      reportRefusal(payload.blockers);
+      return 1;
+    }
+
+    if (config.mode === 'apply') {
+      const refusePreUp = (code, message) => {
+        const payload = refusedResult(config, stacks, {
+          reason: 'apply-refused',
+          blockers: [simpleBlocker(code, message)],
+        });
+        if (!writeResult(config.resultPath, payload)) return 70;
+        reportRefusal(payload.blockers);
+        return 1;
+      };
+
+      // 1) Planeja o merge antes de qualquer up; nada é escrito aqui.
+      const previous = readCatalogText(config.catalogPath);
+      if (!previous.ok) {
+        return refusePreUp('catalog-read-failed', 'não foi possível ler o catálogo anterior');
+      }
+      let catalogPlan;
+      try {
+        catalogPlan = api.planStackCatalogMerge({
+          catalogText: previous.text,
+          entries: buildCatalogEntries(stacks, tree, enabledIds(stacks), renderedPlan),
+          assignedIds: config.assignedIds,
+        });
+      } catch (error) {
+        const safe = safeError(error, 'catalog-plan-failed', 'planejamento do catálogo recusado');
+        return refusePreUp(safe.code, safe.message);
+      }
+
+      // 2) Revalida o render efetivo com o mesmo contexto antes do up.
+      let revalidated;
+      try {
+        revalidated = await api.renderStackTargetsWithPlan(renderOptions);
+      } catch {
+        return refusePreUp(
+          'render-revalidation-failed',
+          'render efetivo não pôde ser reconferido antes da aplicação',
+        );
+      }
+      if (
+        stableJson(revalidated.plan) !== stableJson(renderedPlan) ||
+        stableJson(revalidated.renders) !== stableJson(rendered)
+      ) {
+        return refusePreUp(
+          'render-revalidation-failed',
+          'render efetivo divergiu antes da aplicação; nada foi aplicado',
+        );
+      }
+
+      // 3) A partir daqui um up é possível: a árvore passa a ser retida.
+      staged.applyStarted = true;
+      let applied;
+      try {
+        applied = await api.applyStackTargets({
+          plan: revalidated.plan,
+          manifest: stacks,
+          preflight: final,
+        });
+      } catch (error) {
+        return incompleteApply(config, stacks, 'apply-failed', error);
+      }
+
+      // 4) Verifica somente o que foi realmente aplicado.
+      if (applied.applied.length > 0) {
+        try {
+          await api.verifyStackTargets({
+            plan: revalidated.plan,
+            renders: revalidated.renders,
+            appliedIds: applied.applied,
+          });
+        } catch (error) {
+          return incompleteApply(config, stacks, 'verify-failed', error);
+        }
+      }
+
+      // 5) Só depois de aplicar e verificar o catálogo é gravado.
+      try {
+        api.writeStackCatalogAtomic(config.catalogPath, catalogPlan);
+      } catch (error) {
+        return incompleteApply(config, stacks, 'catalog-write-failed', error);
+      }
+
+      const payload = {
+        status: 'ok',
+        ok: true,
+        mode: 'apply',
+        version: config.version,
+        digest: final.digest,
+        stacks: [...final.stacks],
+        enabled: enabledIds(stacks),
+        publications: final.publications.length,
+        catalog: config.catalogPath,
+      };
+      if (!writeResult(config.resultPath, payload)) return 70;
+      return 0;
+    }
+
+    const payload = {
+      status: 'ok',
+      ok: true,
+      mode: 'check',
+      version: config.version,
+      digest: final.digest,
+      stacks: [...final.stacks],
+      enabled: enabledIds(stacks),
+      publications: final.publications.length,
+      catalog: '',
+    };
+
+    if (!writeResult(config.resultPath, payload)) {
+      process.stderr.write('stack-install-check: falha ao gravar o resultado\n');
+      return 70;
+    }
+    return 0;
+  } finally {
+    if (config.mode === 'apply' && !staged.applyStarted) {
+      rmSync(tree, { recursive: true, force: true });
+    }
   }
-  if (!final.ok) {
-    reportRefusal(payload.blockers);
-    return 1;
-  }
-  return 0;
+}
+
+/** Falha depois de um up possível: a árvore fica retida e o catálogo intocado. */
+function incompleteApply(config, stacks, reason, error) {
+  const safe = safeError(error, reason, 'aplicação não pôde ser concluída');
+  const applied = error !== null && typeof error === 'object' && Array.isArray(error.applied)
+    ? error.applied.filter((id) => typeof id === 'string')
+    : undefined;
+  const payload = refusedResult(config, stacks, {
+    reason,
+    blockers: [simpleBlocker(safe.code, safe.message)],
+    ...(applied === undefined ? {} : { applied }),
+  });
+  if (!writeResult(config.resultPath, payload)) return 70;
+  reportRefusal(payload.blockers);
+  return 1;
 }
 
 function simpleBlocker(code, message) {

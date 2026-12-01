@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -64,6 +65,7 @@ type InstallResult = {
 
 type FixtureOptions = {
   readonly localEnv?: boolean;
+  readonly applyState?: 'running' | 'exited';
   readonly compose: unknown;
   readonly destination: readonly unknown[];
 };
@@ -162,6 +164,12 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
       ...(options.localEnv ? [
         'printf "%s\\n" "$@" | grep -Fx -- "$RELEASE_STACK_CONFIG_ROOT/app.env" >/dev/null || exit 42',
         '[ "$COMPOSE_DISABLE_ENV_FILE" = 1 ] || exit 43',
+      ] : []),
+      ...(options.applyState ? [
+        'case " $* " in',
+        '  *" up -d "*) printf "up\\n" >> "$MOCK_COMPOSE_LOG"; exit 0 ;;',
+        `  *" ps --format json "*) printf "ps\\n" >> "$MOCK_COMPOSE_LOG"; printf '%s\\n' '[{"Service":"web","State":"${options.applyState}"}]'; exit 0 ;;`,
+        'esac',
       ] : []),
       'cat "$MOCK_COMPOSE_OUTPUT"',
     ].join('\n'),
@@ -364,6 +372,44 @@ test('bundle alterado após a declaração do digest bloqueia antes do render', 
   assert.equal(existsSync(fixture.composeLog), false);
   assert.equal(existsSync(fixture.collectorLog), false);
   assert.equal(readResult(fixture.result).ok, false);
+});
+
+test('apply verifica antes do catálogo e retém a árvore após início do up', (t) => {
+  for (const state of ['running', 'exited'] as const) {
+    const fixture = makeFixture(t, {
+      localEnv: true, applyState: state, compose: { services: { web: {} } }, destination: [],
+    });
+    const parent = join(fixture.dir, 'installed');
+    const configRoot = join(fixture.dir, 'config');
+    const catalog = join(fixture.dir, 'stacks.yaml');
+    const neighbor = 'stacks:\n  - id: beta\n    compose: /fixture/beta.yaml\n    enabled: false\n';
+    mkdirSync(parent, { mode: 0o700 });
+    mkdirSync(configRoot);
+    writeFileSync(join(configRoot, 'app.env'), 'COMPOSE_PROFILES=extra\n');
+    writeFileSync(catalog, neighbor);
+    const result = spawnSync(BASH, [fixture.installer], {
+      env: installerEnv(fixture, {
+        RELEASE_MODE: 'apply', RELEASE_STACK_PARENT: parent,
+        RELEASE_STACK_CATALOG: catalog, RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+        RELEASE_STACK_CONFIG_ROOT: configRoot,
+      }), encoding: 'utf8',
+    });
+    assert.equal(result.status, state === 'running' ? 0 : 1, result.stderr);
+    assert.match(readFileSync(fixture.composeLog, 'utf8'), /up\n[\s\S]*ps\n/);
+    const catalogText = readFileSync(catalog, 'utf8');
+    if (state === 'running') {
+      assert.ok(catalogText.startsWith(neighbor));
+      assert.ok(catalogText.includes(`env: ${join(configRoot, 'app.env')}`));
+      const compose = catalogText.match(/^    compose: (.*stack-target-.*)$/m)?.[1];
+      assert.ok(compose && existsSync(compose));
+    } else {
+      assert.equal(catalogText, neighbor);
+      assert.ok(readdirSync(parent).some((entry) =>
+        existsSync(join(parent, entry, 'stacks', 'alpha', 'compose.yaml'))));
+      assert.equal(readResult(fixture.result).ok, false);
+      assert.match(result.stderr, /verify/);
+    }
+  }
 });
 
 test('lock ocupado retorna 75 sem renderizar nem gravar resultado', async (t) => {
