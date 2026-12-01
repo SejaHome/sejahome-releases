@@ -59,6 +59,10 @@ type InstallResult = {
   readonly enabled: readonly string[];
   readonly publications: number;
   readonly catalog: string;
+  readonly applied?: readonly string[];
+  readonly receipt?: string;
+  readonly verification?: string;
+  readonly catalogWrite?: string;
   readonly reason?: string;
   readonly blockers?: readonly InstallBlocker[];
 };
@@ -221,6 +225,7 @@ function installerEnv(
     RELEASE_BUNDLE: fixture.bundle,
     RELEASE_RESULT: fixture.result,
     RELEASE_STACK_CATALOG: '',
+    RELEASE_STACK_RECEIPT_DIR: '',
     RELEASE_STACK_COMPOSE: fixture.composeBin,
     RELEASE_STACK_COLLECTOR: fixture.collectorBin,
     RENDER_JSON: '',
@@ -425,6 +430,68 @@ test('apply verifica antes do catálogo e retém a árvore após início do up',
       assert.match(result.stderr, /verify/);
     }
   }
+});
+
+test('apply com recibo grava applied e deixa verificação e catálogo pendentes', (t) => {
+  const fixture = makeFixture(t, {
+    localEnv: true, applyState: 'running', compose: { services: { web: {} } }, destination: [],
+  });
+  const parent = join(fixture.dir, 'installed');
+  const configRoot = join(fixture.dir, 'config');
+  const catalog = join(fixture.dir, 'stacks.yaml');
+  const receiptDir = join(fixture.dir, 'receipt');
+  const neighbor = 'stacks:\n  - id: beta\n    compose: /fixture/beta.yaml\n    enabled: false\n';
+  mkdirSync(parent, { mode: 0o700 });
+  mkdirSync(configRoot);
+  mkdirSync(receiptDir, { mode: 0o700 });
+  writeFileSync(join(configRoot, 'app.env'), 'COMPOSE_PROFILES=extra\n');
+  writeFileSync(catalog, neighbor);
+
+  const result = spawnSync(BASH, [fixture.installer], {
+    env: installerEnv(fixture, {
+      RELEASE_MODE: 'apply', RELEASE_STACK_PARENT: parent,
+      RELEASE_STACK_CATALOG: catalog, RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+      RELEASE_STACK_CONFIG_ROOT: configRoot,
+      RELEASE_STACK_RECEIPT_DIR: receiptDir,
+    }), encoding: 'utf8',
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const log = readFileSync(fixture.composeLog, 'utf8');
+  assert.match(log, /(?:^|\n)up\n/);
+  assert.doesNotMatch(log, /(?:^|\n)ps\n/);
+  assert.equal(readFileSync(catalog, 'utf8'), neighbor);
+
+  const receipt = JSON.parse(readFileSync(join(receiptDir, 'receipt.json'), 'utf8')) as {
+    readonly stage: string;
+    readonly digest: string;
+    readonly tree: string;
+    readonly applied: readonly string[];
+  };
+  assert.equal(receipt.stage, 'applied');
+  assert.equal(receipt.digest, fixture.digest);
+  assert.deepEqual(receipt.applied, ['alpha']);
+  assert.ok(existsSync(join(receipt.tree, 'stacks', 'alpha', 'compose.yaml')));
+
+  const payload = readResult(fixture.result);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.receipt, 'applied');
+  assert.equal(payload.verification, 'pending');
+  assert.equal(payload.catalogWrite, 'pending');
+});
+
+test('check recusa RELEASE_STACK_RECEIPT_DIR sem renderizar', (t) => {
+  const fixture = makeFixture(t, { compose: { services: { web: {} } }, destination: [] });
+  const receiptDir = join(fixture.dir, 'receipt');
+  mkdirSync(receiptDir, { mode: 0o700 });
+
+  const result = spawnSync(BASH, [fixture.installer], {
+    env: installerEnv(fixture, { RELEASE_STACK_RECEIPT_DIR: receiptDir }), encoding: 'utf8',
+  });
+
+  assert.equal(result.status, 64, result.stderr);
+  assert.equal(existsSync(fixture.composeLog), false);
+  assert.equal(existsSync(fixture.result), false);
 });
 
 test('lock ocupado retorna 75 sem renderizar nem gravar resultado', async (t) => {

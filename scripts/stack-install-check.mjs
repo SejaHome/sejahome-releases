@@ -26,6 +26,13 @@
  *      estado final com `verifyStackTargets` e só então grava o catálogo com o
  *      plano calculado, de forma atômica.
  *
+ * Opção interna opt-in: quando `RELEASE_STACK_RECEIPT_DIR` é um diretório
+ * absoluto em `apply`, o staging privado e a ausência de recibo são validados
+ * antes de qualquer `up`; depois de `applyStackTargets` o recibo é gravado em
+ * `applied` e o resultado retorna com verificação e catálogo ainda pendentes.
+ * Nesse modo `verifyStackTargets` não é chamado e o catálogo não é gravado.
+ * Vazio mantém o fluxo local atual. Em `check` a opção é recusada.
+ *
  * Limpeza: em `check` a árvore vive dentro do temporário do shell. Em `apply`
  * a árvore é extraída no pai persistente e não é movida; falha antes de um
  * `up` possível remove apenas a árvore de staging. A partir do início possível
@@ -152,6 +159,7 @@ function readConfig(env) {
   const catalog = env.RELEASE_STACK_CATALOG ?? '';
   const parent = env.RELEASE_STACK_PARENT ?? '';
   const assignedRaw = env.RELEASE_STACK_ASSIGNED_IDS ?? '';
+  const receiptDir = env.RELEASE_STACK_RECEIPT_DIR ?? '';
 
   if (mode === 'check') {
     if (catalog !== '') {
@@ -162,6 +170,9 @@ function readConfig(env) {
     }
     if (assignedRaw !== '') {
       throw new UsageError('RELEASE_STACK_ASSIGNED_IDS só é aceito em mode=apply');
+    }
+    if (receiptDir !== '') {
+      throw new UsageError('RELEASE_STACK_RECEIPT_DIR só é aceito em mode=apply');
     }
   } else {
     if (catalog === '') {
@@ -187,6 +198,9 @@ function readConfig(env) {
       throw new UsageError('RELEASE_WORK_DIR precisa ser o pai persistente em mode=apply');
     }
     assertPrivateParent(parent);
+    if (receiptDir !== '' && !isAbsolute(receiptDir)) {
+      throw new UsageError('RELEASE_STACK_RECEIPT_DIR precisa ser absoluto');
+    }
     if (assignedRaw === '') {
       throw new UsageError('RELEASE_STACK_ASSIGNED_IDS é obrigatório em mode=apply');
     }
@@ -202,6 +216,7 @@ function readConfig(env) {
     bundle: env.RELEASE_BUNDLE,
     resultPath: env.RELEASE_RESULT,
     catalogPath: catalog,
+    receiptDir: mode === 'apply' ? receiptDir : '',
     assignedIds: mode === 'apply' ? parseAssignedIds(assignedRaw) : Object.freeze([]),
     compose:
       env.RELEASE_STACK_COMPOSE === undefined || env.RELEASE_STACK_COMPOSE === ''
@@ -224,8 +239,9 @@ async function loadApis() {
   let apply;
   let verify;
   let catalog;
+  let receipt;
   try {
-    [manifest, product, preflight, render, apply, verify, catalog] = await Promise.all([
+    [manifest, product, preflight, render, apply, verify, catalog, receipt] = await Promise.all([
       import('../dist/src/manifest.js'),
       import('../dist/src/stack-product.js'),
       import('../dist/cli/stack-preflight.js'),
@@ -233,6 +249,7 @@ async function loadApis() {
       import('./stack-target-apply.mjs'),
       import('./stack-target-verify.mjs'),
       import('./stack-target-catalog.mjs'),
+      import('./stack-target-receipt.mjs'),
     ]);
   } catch {
     throw new DependencyError('módulos dist ou helpers indisponíveis; execute pnpm build');
@@ -248,6 +265,8 @@ async function loadApis() {
     verifyStackTargets: verify.verifyStackTargets,
     planStackCatalogMerge: catalog.planStackCatalogMerge,
     writeStackCatalogAtomic: catalog.writeStackCatalogAtomic,
+    readReceipt: receipt.readReceipt,
+    writeAppliedReceipt: receipt.writeAppliedReceipt,
   };
   for (const [name, value] of Object.entries(functions)) {
     if (typeof value !== 'function') {
@@ -673,7 +692,33 @@ async function main(env) {
         );
       }
 
-      // 3) A partir daqui um up é possível: a árvore passa a ser retida.
+      // 3) Com recibo habilitado, o staging privado e a ausência de recibo
+      //    são validados antes de qualquer up; nada é escrito aqui.
+      const receiptDir = config.receiptDir;
+      if (receiptDir !== '') {
+        let present = false;
+        try {
+          api.readReceipt({ dir: receiptDir });
+          present = true;
+        } catch (error) {
+          const code = error !== null && typeof error === 'object' ? error.code : undefined;
+          if (code !== 'receipt-not-found') {
+            return refusePreUp(
+              'receipt-staging-invalid',
+              'staging do recibo inválido para esta execução',
+            );
+          }
+          // Ausência de recibo é o estado esperado antes do up.
+        }
+        if (present) {
+          return refusePreUp(
+            'receipt-already-present',
+            'recibo já existente; nada foi aplicado',
+          );
+        }
+      }
+
+      // 4) A partir daqui um up é possível: a árvore passa a ser retida.
       staged.applyStarted = true;
       let applied;
       try {
@@ -686,7 +731,40 @@ async function main(env) {
         return incompleteApply(config, stacks, 'apply-failed', error);
       }
 
-      // 4) Verifica somente o que foi realmente aplicado.
+      // 5) Com recibo habilitado, grava `applied` e encerra com verificação e
+      //    catálogo pendentes; verify e escrita do catálogo não são chamados.
+      if (receiptDir !== '') {
+        try {
+          api.writeAppliedReceipt({
+            dir: receiptDir,
+            digest: config.digest,
+            tree,
+            applied: applied.applied,
+          });
+        } catch (error) {
+          return incompleteApply(config, stacks, 'receipt-write-failed', error);
+        }
+
+        const receiptPayload = {
+          status: 'ok',
+          ok: true,
+          mode: 'apply',
+          version: config.version,
+          digest: final.digest,
+          stacks: [...final.stacks],
+          enabled: enabledIds(stacks),
+          publications: final.publications.length,
+          catalog: config.catalogPath,
+          applied: [...applied.applied],
+          receipt: 'applied',
+          verification: 'pending',
+          catalogWrite: 'pending',
+        };
+        if (!writeResult(config.resultPath, receiptPayload)) return 70;
+        return 0;
+      }
+
+      // 6) Verifica somente o que foi realmente aplicado.
       if (applied.applied.length > 0) {
         try {
           await api.verifyStackTargets({
@@ -699,7 +777,7 @@ async function main(env) {
         }
       }
 
-      // 5) Só depois de aplicar e verificar o catálogo é gravado.
+      // 7) Só depois de aplicar e verificar o catálogo é gravado.
       try {
         api.writeStackCatalogAtomic(config.catalogPath, catalogPlan);
       } catch (error) {
