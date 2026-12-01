@@ -1,8 +1,9 @@
 # Stacks Compose do produto
 
-Este documento descreve o manifesto de produto `release/stacks.yaml` e a
-validação de `src/stack-product.ts`. Ele é separado do manifesto de release
-`release.yaml` e não cria workflow, catálogo, deploy nem operação de host.
+Este documento descreve o manifesto de produto `release/stacks.yaml`, a
+validação de `src/stack-product.ts` e o fluxo opt-in de stacks. Ele é separado
+do manifesto de release `release.yaml` e não cria catálogo, deploy nem operação
+de host; a documentação não altera workflow.
 
 ## Separação entre release e stacks
 
@@ -12,9 +13,9 @@ validação de `src/stack-product.ts`. Ele é separado do manifesto de release
 | `release/stacks.yaml` | Declaração dos stacks Compose do produto. | IDs, arquivos Compose, ambiente e nomes de projeto. |
 
 O digest continua apenas em `release.yaml`. No fluxo opt-in, esse digest único
-cobre o arquivo bundle inteiro. O manifesto de stacks não declara `digest`,
-`image`, `artifacts` nem conteúdo de ambiente; a conferência de digest fica para
-a integração futura que ligar release e stacks.
+cobre o arquivo bundle inteiro e o workflow confere o sha256 do arquivo. O
+manifesto de stacks não declara `digest`, `image`, `artifacts` nem conteúdo de
+ambiente; a ligação entre release e stacks pertence ao fluxo opt-in.
 
 ## Formato
 
@@ -64,8 +65,8 @@ caminhos do host e não precisam existir na máquina que valida o manifesto.
 
 O catálogo do `stackctl` usa caminhos absolutos de arquivos existentes. A
 conversão de `release/stacks.yaml` para esse catálogo, incluindo a resolução do
-diretório do artefato, é responsabilidade da integração futura; este recorte não
-gera nem escreve catálogo.
+diretório do artefato, pertence ao fluxo opt-in; o recorte do manifesto não gera
+nem escreve catálogo.
 
 ## Sem segredos no manifesto
 
@@ -126,16 +127,45 @@ pnpm lint
 pnpm test
 ```
 
-Este recorte não adiciona subcomando à CLI, não altera `src/index.ts`, não cria
-workflow, não muda a tag `v1` e não publica nem faz deploy.
+O recorte do manifesto de produto não adiciona subcomando à CLI, não altera
+`src/index.ts`, não muda a tag `v1` e não publica nem faz deploy. O workflow de
+stacks existe separadamente e é descrito abaixo.
 
 ## Fluxo opt-in de stacks
 
-Esta seção é aditiva e fecha o contrato do fluxo opt-in que aplica
+Esta seção separa o estado atual do plano aprovado do fluxo opt-in que aplica
 `release/stacks.yaml`. O `release.yaml` continua sendo a única fonte de versão e
-digest; o manifesto de stacks é o já aprovado. Nenhum workflow, código, ref, tag
-ou catálogo é criado nesta entrega: a superfície abaixo é implementada e provada
-em tarefa própria.
+digest; o manifesto de stacks é o já aprovado. A entrega desta revisão é
+documental: não altera workflow, código, ref, tag, catálogo ou host.
+
+### Estado atual
+
+- `.github/workflows/stack-deploy.yml` existe, é somente `workflow_call` e hoje
+  executa apenas `mode: check`. A pré-checagem recusa `mode: apply` porque o
+  runner oficial (LXC 6090) não é o host de destino e a interface atual não
+  prova que o job roda nele.
+- `scripts/stack-install.sh` concentra uma única chamada de efeito: valida,
+  extrai, renderiza, coleta, compara e, no código, aplica, verifica e grava o
+  catálogo. O lock atual é `scripts/stack-target-lock.sh` sobre um caminho
+  absoluto `RELEASE_LOCK` do host que executa o job.
+- Os helpers `scripts/stack-target-*.sh`, `.mjs` e `.py` e a CLI de preflight
+  existem. `tests/stack-install.spec.ts` cobre `check` e `apply` em fixture; não
+  há prova em destino real nem execução de `apply` pelo workflow.
+- Entradas atuais: `environment`, `manifest`, `stacks`, `version`,
+  `expected-digest`, `bundle`, `mode`, `lock`, `catalog`, `config-root`,
+  `parent`, `assigned-ids`, `runs-on`, `target-ref` e `platform-ref`.
+- `release-deploy.yml`, `release-validate.yml`, `self-test.yml`, a tag `v1`, o
+  padrão `platform-ref: v1` e o fluxo servido por `v1`, incluindo AYHA,
+  permanecem intocados.
+
+### Plano aprovado
+
+O plano substitui a aplicação remota monolítica por steps nativos do GitHub.
+Cada fase é um step com uma responsabilidade, e o lock deixa de ser um arquivo
+local do job para ser um lock persistente e atômico mantido no 6090, com escopo
+no ID canônico do destino e dono no repositório/run. O plano ainda não está
+implementado; nomes de script, transporte e detalhes de fiação ficam para a
+tarefa de implementação.
 
 ### Legado e opt-in
 
@@ -146,39 +176,41 @@ em tarefa própria.
   padrão `platform-ref: v1` e os scripts do adaptador não mudam. O fluxo legado
   servido por `v1`, incluindo AYHA, permanece intocado. Nenhuma entrada `stacks`,
   `mode`, `lock` ou `catalog` é acrescentada a eles.
-- O fluxo novo é opt-in, exige um ref estável novo (ou SHA), nunca `v1` ou
-  `dev`, e o produto fixa workflow e `platform-ref` no mesmo commit. Criar e
+- O fluxo novo é opt-in, exige SHA completo de `platform-ref` (nunca `v1`, `dev`
+  ou tag), e o produto fixa workflow e `platform-ref` no mesmo commit. Criar e
   promover esse ref é decisão de publicação separada.
 - Sem Compose, o caminho normal de publicação não muda. Com Compose sem porta
   publicada no host, o fluxo novo continua sem comparação de portas, mas mantém
-  validação, lock, aplicação e catálogo quando aplicáveis.
+  validação, lock, preparação, aplicação e catálogo quando aplicáveis.
+- O plano não altera o comportamento do fluxo `v1` nem de AYHA e não promete
+  proteção contra eles; a separação é de escopo, não de exclusão.
 
 ### Superfície única
 
 | Item | Situação |
 | --- | --- |
-| `.github/workflows/stack-deploy.yml` (nome proposto) | Novo; somente `workflow_call`. |
-| `scripts/stack-install.sh` (nome proposto) | Novo; instalador comum da plataforma, no mesmo ref do workflow. |
-| `release/stacks.yaml` | Já aprovado; lido como dado. |
-| `scripts/stack-target-lock.sh`, `cli/stack-preflight.ts`, `src/stack-ports.ts`, `src/stack-product.ts`, `src/manifest.ts` | Reutilizados sem alteração. |
+| `.github/workflows/stack-deploy.yml` | Existe; somente `workflow_call`; hoje só `check`. |
+| `scripts/stack-install.sh` | Existe; chamada única atual de check/apply. O plano a substitui por steps. |
+| `scripts/stack-target-lock.sh` | Existe; lock local do job. Não é o mecanismo de lock do plano. |
+| `scripts/stack-target-*.sh`, `.mjs`, `.py`, `cli/stack-preflight.ts`, `src/stack-ports.ts`, `src/stack-product.ts` | Existem; peças reutilizáveis, com fiação a ajustar. |
 | `release-deploy.yml`, `release-validate.yml`, `self-test.yml`, tag `v1` | Intocados. |
 
-O instalador é código da plataforma, no mesmo ref do workflow, e o único
-entrypoint do fluxo. Não existe `release/adapter/stack.sh`, entrada
-`adapter-path` nem script de produto no caminho novo. O produto entrega apenas
+O plano não tem um entrypoint monolítico de produto. O workflow chama peças
+versionadas da plataforma em steps separados; `stack-install.sh` e o lock local
+do desenho atual não são o contrato do fluxo novo. O produto entrega apenas
 `release/stacks.yaml`, os Compose e os arquivos de ambiente como dados; não
-fornece código que executa a ordem, não substitui o instalador e não pula a
-checagem.
+fornece código que executa a ordem, não substitui os steps e não pula a
+checagem. Não existe `release/adapter/stack.sh`, entrada `adapter-path`, hook de
+produto ou comando vindo do manifesto.
 
-O workflow faz checkout, chama o instalador uma vez e valida o resultado. O
-instalador é a camada de efeito e só roda a partir do workflow. A CLI
-(`release-platform`, `stack-preflight`) continua pura: lê arquivos e responde,
-sem Docker, SSH, host ou deploy.
+A CLI (`release-platform`, `stack-preflight`) continua pura: lê arquivos e
+responde, sem Docker, SSH, host ou deploy. Preparação, coleta, aplicação e
+verificação são steps de efeito e usam apenas as peças versionadas e o destino
+declarado.
 
-### Entradas, saídas e pré-checagem
+### Entradas e pré-checagem
 
-As entradas são somente do fluxo novo; nenhuma é acrescentada aos workflows
-atuais:
+As entradas abaixo são as do plano; nenhuma é acrescentada aos workflows atuais:
 
 | Nome | Obrigatório | Padrão | Papel |
 | --- | --- | --- | --- |
@@ -187,138 +219,169 @@ atuais:
 | `stacks` | sim | - | `release/stacks.yaml` relativo ao checkout. |
 | `version` | sim | - | Versão do release; conferida com o manifesto. |
 | `expected-digest` | sim | - | Digest `sha256:` único e esperado. |
-| `bundle` | sim | - | Arquivo bundle único, absoluto no runner, fora do workspace; o sha256 do arquivo é o digest conferido. |
-| `mode` | não | `check` | `check` ou `apply`; não existe modo só de aplicação. |
-| `lock` | sim | - | Caminho absoluto do lock de host, fora do workspace. |
-| `catalog` | não | vazio | Caminho absoluto do catálogo; vazio não escreve. |
-| `runs-on` | não | `["ubuntu-latest"]` | Runner do destino, em JSON; o padrão só é aceito com `test`. |
+| `bundle` | sim | - | Arquivo bundle absoluto no runner 6090, fora do workspace; o sha256 do arquivo é o digest conferido. |
+| `mode` | não | `check` | `check` ou `apply`; `apply` continua bloqueado até a prova de destino. |
+| `catalog` | não | vazio | Caminho absoluto no destino; vazio não escreve; só em `apply`. |
+| `config-root` | não | vazio | Diretório absoluto da configuração real no destino; necessário quando há `env`. |
+| `parent` | não | vazio | Diretório pai privado da extração no destino; só em `apply`. |
+| `assigned-ids` | não | vazio | JSON array de IDs atribuídos pelo provisionamento confiável; só em `apply`. |
+| `runs-on` | não | `["ubuntu-latest"]` | Runner do job, em JSON; o padrão só é aceito com `test`. |
 | `target-ref` | não | SHA do evento | Ref do chamador usado no checkout. |
-| `platform-ref` | sim | - | Ref do workflow, instalador e CLI; mesmo commit do `uses`. |
+| `platform-ref` | sim | - | SHA completo de 40 hex; nunca `v1`, `dev` ou tag. |
 
-`bundle`, `lock` e `catalog` precisam ser absolutos, fora de
-`$GITHUB_WORKSPACE` e com o diretório pai existente. `catalog` só é aceito com
-`mode: apply`; em `check` precisa vir vazio. `platform-ref` não tem padrão `v1`:
-o fluxo novo exige um ref que contenha o instalador e a CLI de stacks.
+`bundle` é absoluto no runner 6090 e fora do workspace. `catalog`, `config-root`
+e `parent` são caminhos absolutos do destino, não do runner: o step de
+preparação os valida no destino antes de extrair ou escrever. `catalog` só é
+aceito em `apply`; em `check` precisa vir vazio. `platform-ref` não tem padrão
+`v1`. O `lock` deixa de ser entrada: o step de lock deriva o ID canônico do
+destino e adquire o lock no 6090.
 
-Saídas, preenchidas somente com resultado válido e `ok: true`: `status`
-(`ok`), `version`, `digest`, `mode`, `stacks`, `enabled`, `publications`
-(quantidade de portas de host conferidas; `0` sem publicação) e `catalog`
-(caminho escrito ou vazio). Falha não produz saída de sucesso. O
-`$GITHUB_STEP_SUMMARY` e o log mostram ambiente, versão, digest, modo, IDs,
-quantidade de publicações e caminho do catálogo; nunca o JSON do Compose, o
-conteúdo de `env` ou o inventário bruto.
+Saídas, preenchidas somente com resultado válido e `ok: true`: `status` (`ok`),
+`version`, `digest`, `mode`, `stacks`, `enabled`, `publications` (quantidade de
+portas de host conferidas; `0` sem publicação) e `catalog` (caminho escrito ou
+vazio). Falha não produz saída de sucesso. O `$GITHUB_STEP_SUMMARY` e o log
+mostram ambiente, versão, digest, modo, IDs, quantidade de publicações e caminho
+do catálogo; nunca o JSON do Compose, o conteúdo de `env` ou o inventário bruto.
 
-Antes de chamar o instalador, o workflow confere, sem Docker, SSH ou mutação de
+Antes de adquirir o lock, o workflow confere, sem Docker, SSH ou mutação de
 host:
 
 1. `environment`, `mode` e o JSON de `runs-on`. Fora de `test`, o runner
-   hospedado padrão é recusado; o destino é um runner próprio declarado.
-2. `bundle`, `lock` e `catalog` absolutos, fora do workspace, com diretório pai
-   existente; `catalog` somente em `apply` e sem symlink no caminho.
-3. `manifest` e `stacks` presentes no checkout; `$PLATFORM/scripts/stack-install.sh`
-   e a CLI de stacks construída e acessível, no mesmo commit do `uses`.
-4. Manifesto válido e versão igual a `version`; um único digest distinto em
+   hospedado padrão é recusado; o destino é um alvo declarado.
+2. `platform-ref` como SHA completo; o checkout da plataforma no mesmo commit;
+   `manifest` e `stacks` presentes no checkout, sem symlink.
+3. Manifesto válido e versão igual a `version`; um único digest distinto em
    `artifacts[].digest`, igual a `expected-digest`.
-5. Bundle existe como arquivo regular e legível; o sha256 do arquivo do bundle
-   confere com `expected-digest` antes de extrair ou ler qualquer entrada. O
-   `artifact verify` por arquivo do fluxo legado não é usado como prova do
-   bundle novo.
-6. Caminho absoluto do resultado, criado pela plataforma fora do workspace.
+4. `bundle` absoluto, fora do workspace, arquivo regular e legível; o sha256 do
+   arquivo confere com `expected-digest` antes de transferir, extrair ou ler
+   qualquer entrada. O `artifact verify` por arquivo do fluxo legado não é usado
+   como prova do bundle novo.
+5. Caminhos do destino (`catalog`, `config-root`, `parent`) com forma absoluta,
+   fora do workspace e sem segmento de travessia; `catalog` somente em `apply`.
+   Existência, tipo e symlink são conferidos no destino pelo step 3, já sob o
+   lock; `config-root` é exigido quando algum stack declara `env`.
+6. ID canônico do destino derivado de `environment` e do alvo declarado, nunca
+   do caminho do workspace nem apenas do label do runner.
+7. Caminho absoluto do resultado, criado pela plataforma fora do workspace.
+
+Essa pré-checagem é somente leitura e não toca o destino.
 
 ### Bundle, digest e staging
 
 No fluxo opt-in, um único digest `sha256:` cobre o bundle inteiro. Compose, o
 manifesto de stacks e os demais arquivos versionados viajam dentro do arquivo
 bundle. O `env` declarado no manifesto continua sendo um arquivo versionado do
-bundle; o `.env` real do host e os profiles locais ficam fora do bundle e não
+bundle; o `.env` real do destino e os profiles locais ficam fora do bundle e não
 entram no digest.
 
-- O digest é conferido no arquivo do bundle antes de extrair ou ler qualquer
-  entrada. Bundle ausente, não regular, ilegível ou com sha256 diferente de
-  `expected-digest` encerra antes do staging, da renderização e de qualquer
+- O digest é conferido no 6090 e reconferido no destino antes de extrair ou ler
+  qualquer entrada. Bundle ausente, não regular, ilegível ou com sha256 diferente
+  de `expected-digest` encerra antes do staging, da renderização e de qualquer
   leitura de conteúdo.
-- A extração ocorre em uma árvore privada: diretório absoluto, fora do workspace,
-  criado com permissão restrita. Em `check`, a árvore é descartável. Em `apply`,
-  render e aplicação usam a mesma árvore em caminho estável; ela é mantida
-  enquanto referenciada pelo stack ou catálogo. Nada é extraído sobre o checkout,
-  o bundle original ou o catálogo.
+- A extração ocorre em uma árvore privada no destino: diretório absoluto, fora
+  do workspace, criado com permissão restrita. Em `check`, a árvore é
+  descartável. Em `apply`, render e aplicação usam a mesma árvore em caminho
+  estável; ela é mantida enquanto referenciada pelo stack ou catálogo. Nada é
+  extraído sobre o checkout, o bundle original ou o catálogo.
 - A extração recusa travessia (`..` ou caminho absoluto), link simbólico ou
   físico, entrada que não seja arquivo regular ou diretório, nome duplicado e
   normalização ambígua. Ambiguidade não é resolvida por "último vence".
-- A unidade verificada é a fonte dos arquivos versionados usados no render e
-  no apply. O `--env-file` real vem da configuração local; não há reextração, leitura
-  do bundle original nem mistura com o workspace entre check e apply.
-- `.env` real do host e profiles efetivos (`COMPOSE_PROFILES` ou equivalente
-  local) são preservados; o bundle nunca os sobrescreve. A mesma seleção e
-  validação de ambiente e profiles usada no render é refeita antes do `up`;
-  divergência falha antes de aplicar.
+- A unidade verificada é a fonte dos arquivos versionados usados no render e no
+  apply. O `--env-file` real vem da configuração do destino; não há reextração,
+  leitura do bundle original nem mistura com o workspace entre check e apply.
+- Os comandos e scripts usados em preparar, coletar, aplicar e verificar são
+  temporários e versionados no `platform-ref`, copiados para a árvore privada e
+  removidos pela limpeza. Eles não vêm do manifesto e não executam comando
+  arbitrário do produto.
+- `.env` real do destino e profiles efetivos (`COMPOSE_PROFILES` ou equivalente
+  local) são preservados; o bundle nunca os sobrescreve. A resolução do `env`
+  ocorre sob `config-root` com `realpath`, recusa link que escape e não copia o
+  conteúdo para o runner nem para log, resultado ou summary. A mesma seleção e
+  validação de ambiente e profiles é refeita antes do `up`; divergência falha
+  antes de aplicar.
 - Depois da aplicação, a verificação final confirma o estado efetivo a partir da
   mesma unidade verificada; só então o catálogo é escrito.
 
-### Chamada única e ordem
+### Steps e ordem
 
-A chamada de efeito é um único passo, já sob o lock de host:
+O lock é adquirido antes de preparar o destino e liberado no fim. A ordem é do
+workflow, não do produto; nenhum script ou hook de produto é chamado entre as
+fases.
 
-```bash
-"$PLATFORM/scripts/stack-target-lock.sh" "$LOCK" -- \
-  bash "$PLATFORM/scripts/stack-install.sh"
-```
+| # | Step | Papel |
+| --- | --- | --- |
+| 1 | Validar | Pré-checagem sem efeito no destino: entradas, manifesto, versão, digest único e sha256 do bundle. |
+| 2 | Adquirir lock | Lock atômico e persistente no 6090 por ID canônico do destino; devolve comprovante exclusivo. |
+| 3 | Preparar no destino | Árvore privada, reconferência do bundle, extração, resolução do env/profiles reais e render. |
+| 4 | Coletar | Somente com publicação de host: comandos e scripts temporários versionados coletam `ss` e Docker e normalizam. |
+| 5 | Comparar | Preflight puro sobre o lote completo e o inventário; lista todos os conflitos. |
+| 6 | Aplicar no destino | Somente em `apply`: IDs habilitados, mesmo render/contexto, script temporário versionado. |
+| 7 | Verificar | Estado efetivo no destino a partir da mesma unidade. |
+| 8 | Atualizar catálogo | Escrita atômica no destino, somente depois da verificação. |
+| 9 | Liberar e limpar | `if: always()`: remove temporários e libera o lock com o comprovante, best effort. |
 
-O passo usa `set -euo pipefail`, `timeout-minutes: 25`, sem
-`continue-on-error`, e o job inteiro tem `timeout-minutes: 30`. O wrapper
-adquire o lock antes do callback; `64` (uso inválido), `69` (`flock` ausente) e
-`75` (lock ocupado ou não aberto) significam instalador não executado. O lock é
-não bloqueante e único por host, compartilhado por todos os stacks e ambientes
-daquele host; um lock por ambiente não impediria conflito de porta. O instalador
-não readquire o mesmo lock. O lock é consultivo: operador, manutenção e qualquer
-outro processo precisam usar o mesmo caminho.
+O lock tem estas regras:
 
-A ordem é do instalador, não do produto; nenhum script ou hook de produto é
-chamado entre as etapas.
+- **Chave:** ID canônico do destino, derivado de `environment` e do alvo
+  declarado. Não é o caminho do workspace, o label do runner nem o nome do
+  stack. Execuções de repositórios diferentes no mesmo destino disputam a mesma
+  chave; destinos diferentes não se bloqueiam.
+- **Dono:** repositório, `run_id` e tentativa do run, não a chave. O dono fica
+  registrado no lock e identifica quem pode liberar.
+- **Aquisição atômica:** só um dono por chave. Se já houver dono, o step falha
+  imediatamente, antes de preparar o destino, sem esperar e sem executar efeito.
+- **Comprovante exclusivo:** a aquisição devolve um comprovante que a liberação
+  exige. A liberação não aceita apenas a chave; um run não libera o lock de
+  outro. O comprovante não é impresso em log ou summary.
+- **Órfão:** lock sem liberação não é removido automaticamente. Não há TTL,
+  quebra automática, `steal` nem limpeza por conveniência; o operador decide e
+  limpa. Até lá, a próxima execução falha rápido.
+- **Persistência:** o lock vive no 6090, não no processo do step, por isso
+  permanece entre os steps nativos. Nenhum step readquire a mesma chave.
+- **Limpeza:** o step 9 roda com `if: always()`, remove a árvore e os scripts
+  temporários quando possível e tenta liberar o lock com o comprovante. Falha de
+  limpeza é reportada e não transforma falha de efeito em sucesso; o lock pode
+  permanecer e a próxima execução falha rápido.
 
-1. Reconferir, sob o lock, manifesto, stacks, versão, digest único e o sha256
-   do arquivo do bundle antes de extrair. Divergência, arquivo ausente ou versão
-   diferente de `RELEASE_VERSION` encerram antes da extração e da coleta.
-2. Renderizar cada stack declarado, uma vez, a partir do staging verificado, com
-   o Compose, o `project` explícito (ou o `id`), o `env` como `--env-file` quando
-   declarado e os profiles efetivos do destino (`COMPOSE_PROFILES` ou equivalente
-   local).
-   `enabled: false` também é renderizado e precisa ser válido; `enabled` decide
-   apenas a aplicação. O render é escrito fora do repositório e não vai para
-   log, resultado ou summary. O instalador não faz `source` nem `eval` do
-   ambiente.
-3. Se o lote renderizado não publica nenhuma porta de host, não coletar `ss` nem
-   Docker e conferir o lote contra inventário vazio. Sem publicação de host não
-   há comparação de portas; `expose` é porta interna e não conta. Se houver ao
-   menos uma publicação, coletar as duas fontes e normalizá-las; fonte ausente,
-   ilegível ou linha não interpretável é falha, nunca lista vazia.
-4. Rodar o preflight puro sobre o lote completo e o inventário:
-   `node "$RELEASE_STACK_PREFLIGHT" --stacks "$RELEASE_STACKS" --release
-   "$RELEASE_MANIFEST" --digest "$RELEASE_DIGEST" --compose "$RENDER_JSON"
-   --destination "$DESTINATION_JSON"`. Código diferente de `0` encerra antes de
-   qualquer parada, escrita ou aplicação. Não existe `--force`, `--skip-check`,
-   exceção por dono, bind ou projeto, nem bypass para configuração inválida.
-5. Em `mode: check`, escrever o resultado com `ok: true`, sem catálogo, e sair
-   com `0`.
-6. Em `mode: apply`, reconferir que o render efetivo é o mesmo usado no
-   preflight; se profiles, ambiente, projeto ou arquivos mudaram, falhar antes
-   de aplicar. Aplicar somente os IDs habilitados, na mesma unidade verificada e
-   com os mesmos argumentos do render; verificar o estado final; só então
-   escrever o catálogo, se configurado, e o resultado.
-7. Em qualquer falha, sair diferente de `0`, registrar `ok: false` com códigos
-   seguros e não escrever o catálogo. Não há rollback automático nem parada
-   automática para "limpar" porta.
+O step 3 não aplica nada. Ele reconfere o sha256 do bundle no destino, cria a
+árvore privada, extrai, resolve o `env` real sob `config-root`, renderiza cada
+stack uma vez e valida o render. `enabled: false` também é renderizado e precisa ser
+válido; `enabled` decide apenas a aplicação. O render fica na árvore privada e
+não vai para log, resultado ou summary. Não há `source` nem `eval` do ambiente.
+
+O step 4 só roda quando o render do step 3 publica porta de host. Se não
+publica, não chama `ss` nem Docker e o step 5 compara com inventário vazio;
+`expose` é porta interna e não conta. Se publica, os comandos e scripts temporários são copiados
+do `platform-ref`, executados e removidos. Fonte ausente, ilegível ou linha não
+interpretável é falha, nunca lista vazia.
+
+O step 5 é o preflight puro sobre o lote completo e o inventário. Código
+diferente de `0` encerra antes de qualquer escrita ou aplicação. Não existe
+`--force`, `--skip-check`, exceção por dono, bind ou projeto, nem bypass para
+configuração inválida.
+
+Em `mode: check`, o step 5 aprovado encerra com resultado `ok: true`, sem
+catálogo, e o job sai com `0`. Em `mode: apply`, o step 6 reconfere que o render
+efetivo é o mesmo usado na comparação; se profiles, ambiente, projeto ou
+arquivos mudaram, falha antes de aplicar. Aplica somente os IDs habilitados, na
+mesma unidade verificada e com os mesmos argumentos do render; o step 7 verifica
+o estado final; só então o step 8 escreve o catálogo, se configurado.
+
+Em qualquer falha, o job sai diferente de `0`, registra `ok: false` com códigos
+seguros e não escreve o catálogo. Não há rollback automático nem parada
+automática para "limpar" porta.
 
 ### Portas e conflitos
 
-O inventário é a união de listeners nativos (`ss -H -lntu`, sem `-p` e sem
-`sudo`) e publicações Docker (`docker ps` + `docker inspect`, estado do Docker,
-não o `ss`), deduplicada por `(hostPort, protocol)`. `owner`, `state` e `hostIp`
-são informativos e não isentam conflito. A regra estrita de
-`src/stack-ports.ts` é a única: mesma porta de host e mesmo protocolo colidem,
-inclusive entre stacks, entre bindings e com o mesmo dono. Conflito com o
-próprio stack também bloqueia; não há isenção nem parada automática. As duas
-fontes só são obrigatórias quando há publicação de host.
+O inventário é coletado no destino pelo step 4, pela união de listeners nativos
+(`ss -H -lntu`, sem `-p` e sem `sudo`) e publicações Docker (`docker ps` +
+`docker inspect`, estado do Docker, não o `ss`), deduplicada por
+`(hostPort, protocol)`. `owner`, `state` e `hostIp` são informativos e não
+isentam conflito. A regra estrita de `src/stack-ports.ts` é a única: mesma porta
+de host e mesmo protocolo colidem, inclusive entre stacks, entre bindings e com
+o mesmo dono. Conflito com o próprio stack também bloqueia; não há isenção nem
+parada automática. As duas fontes só são obrigatórias quando há publicação de
+host.
 
 Em falha de portas, o preflight devolve **todos** os conflitos do lote em uma
 única execução, sem parar no primeiro. O resultado, o log e o summary listam
@@ -332,60 +395,78 @@ cada conflito; cada item de `blockers` traz `code` (`destination-conflict` ou
 
 Nenhuma mensagem inclui valor de `env`, conteúdo de Compose, `docker inspect`
 bruto ou segredo; apenas porta, protocolo, stack, serviço e dono/estado
-normalizados. O comando sai diferente de `0`, não aplica e não escreve catálogo.
+normalizados. O job sai diferente de `0`, não aplica e não escreve catálogo.
 
 ### Catálogo
 
-O único escritor do catálogo é o instalador, no caminho de `apply`; a plataforma
-nunca escreve, cria ou apaga catálogo.
+O único escritor do catálogo é o step 8 do fluxo novo, no caminho de `apply`;
+nenhum outro step escreve, cria ou apaga catálogo.
 
-- O caminho é injetado em `RELEASE_STACK_CATALOG`; vazio significa não escrever.
-  Não há caminho padrão nem descoberta pelo diretório corrente.
-- A escrita ocorre somente depois de bundle conferido, preflight aprovado,
+- O caminho é injetado em `RELEASE_STACK_CATALOG` no destino; vazio significa
+  não escrever. Não há caminho padrão nem descoberta pelo diretório corrente.
+- A escrita ocorre somente depois de bundle conferido, comparação aprovada,
   aplicação concluída e verificação final bem-sucedida. É atômica (temporário no
   mesmo diretório, depois rename) e idempotente; falha antes do sucesso deixa o
   catálogo anterior intacto. Somente IDs habilitados e aplicados com sucesso são
   atualizados, entradas vizinhas e campos locais são preservados, e ausência no
   manifesto não autoriza remover entrada.
 - O catálogo aponta para caminhos absolutos que precisam continuar existindo. O
-  chamador entrega o bundle em local estável, não em diretório efêmero de
-  checkout. A plataforma exige absoluto e fora do workspace, mas não consegue
-  exigir persistência. Falha de escrita depois de uma aplicação bem-sucedida
-  falha o job; não há rollback, o catálogo antigo permanece e a próxima
-  aplicação aprovada o reconcilia.
+  bundle fica em local estável no destino, não em diretório efêmero de checkout.
+  A plataforma exige absoluto e fora do workspace, mas não consegue exigir
+  persistência. Falha de escrita depois de uma aplicação bem-sucedida falha o
+  job; não há rollback, o catálogo antigo permanece e a próxima aplicação
+  aprovada o reconcilia.
+
+### Checks customizados
+
+O fluxo legado já tem adaptação de preflight e não muda. O fluxo novo não lê
+comando, script ou hook do manifesto e não adota hook agora; checks customizados
+ficam fora deste recorte. Uma integração posterior só é aceitável se for trivial
+e segura, sem executar conteúdo arbitrário do produto. Qualquer check
+customizado só pode acrescentar bloqueio; nunca contorna a comparação de portas,
+o lock, o digest, o preflight ou o catálogo. Não existe flag de bypass.
 
 ### Falhas fail-closed
 
 | Condição | Efeito |
 | --- | --- |
-| Entrada inválida, ambiente, modo ou runner proibido | Falha na pré-checagem; instalador não é chamado. |
-| Lock relativo/ausente, `flock` ausente, lock ocupado | `64`, `69` ou `75`; instalador não roda. |
-| Manifesto inválido, versão divergente, digest múltiplo ou diferente | Falha antes da aplicação. |
-| Bundle ausente, não regular ou digest divergente | Falha antes da extração e da aplicação; nada é aplicado. |
-| Bundle alterado depois da pré-checagem | Falha no instalador antes da extração, da coleta e da aplicação. |
+| Entrada inválida, ambiente, modo ou runner proibido | Falha na pré-checagem; nenhum efeito no destino. |
+| Lock ocupado, serviço indisponível ou comprovante inválido | Falha antes de preparar; destino não é tocado; órfão não é removido. |
+| Manifesto inválido, versão divergente, digest múltiplo ou diferente | Falha antes de transferir ou extrair. |
+| Bundle ausente, não regular, ilegível ou sha256 divergente no 6090 | Falha antes da transferência; nada é preparado. |
+| Bundle alterado ou sha256 divergente no destino | Falha antes da extração e da aplicação; nada é aplicado. |
 | Travessia, link, duplicata ou entrada ambígua no bundle | Recusa antes da renderização; nada é lido, aplicado ou catalogado. |
 | Render ausente, extra, duplicado ou inválido | Bloqueio; nada é aplicado, mesmo sem portas de host. |
+| `env` ou profiles divergentes entre preparação e aplicação | Falha antes do `up`; nada é aplicado. |
 | Publicação de host e `ss`/Docker indisponível ou saída não interpretável | Falha; inventário não é presumido vazio. |
 | Porta de host ocupada, inclusive pelo próprio stack | Todos os conflitos são listados; nada é aplicado; catálogo não é escrito. |
 | Falha de apply ou de verificação final | Job falha; catálogo não é escrito; sem rollback. |
-| Resultado ausente, inválido ou divergente | Job falha mesmo com saída `0` do instalador. |
+| Resultado ausente, inválido ou divergente | Job falha mesmo com saída `0` do step. |
 | Falha de escrita do catálogo | Job falha; catálogo anterior intacto. |
+| Falha de limpeza ou de liberação do lock | Reportada; não converte falha em sucesso; temporários ou lock podem permanecer e a próxima execução falha rápido. |
 
-Nenhum passo usa `continue-on-error`, `|| true` ou flag de bypass. Sem porta de
-host, a validação, o lock, a aplicação e o catálogo continuam obrigatórios; só a
-comparação de portas deixa de existir.
+Nenhum step de efeito usa `continue-on-error`, `|| true` ou flag de bypass. A
+única tolerância é o step 9, que roda com `if: always()` e reporta falha de
+limpeza sem mascarar o status dos steps de efeito. Sem porta de host, a
+validação, o lock, a preparação, a aplicação, a verificação e o catálogo
+continuam obrigatórios em `apply`; só a comparação de portas deixa de existir.
 
 ### Limites e prova
 
-A plataforma exige a forma da chamada (um entrypoint, uma chamada, o mesmo lock
-e `apply` sempre refaz o check, sem aceitar aprovação de uma chamada anterior),
-as entradas, a versão, o digest único, o
-bundle conferido, os caminhos injetados, a propagação de falha, o resultado JSON
-validado e a ausência de escrita de catálogo pela plataforma. O instalador é
-código da plataforma, então o produto não pode substituir a ordem. A plataforma
-não prova que o host não foi alterado por outro processo, não serializa trabalho
-fora do lock, não impede um operador de rodar Compose diretamente, não consulta
-Registry e não desfaz aplicação.
+A plataforma exige a forma dos steps (lock antes de preparar, um comprovante
+exclusivo, `apply` sempre refaz a comparação e não aceita aprovação de uma
+chamada anterior), as entradas, a versão, o digest único, o bundle conferido, os
+caminhos injetados no destino, a propagação de falha, o resultado JSON validado
+e a escrita de catálogo somente pelo step 8. O produto não pode substituir a
+ordem nem fornecer comando ou hook de manifesto.
+
+A plataforma não prova que o host não foi alterado por outro processo, não
+serializa trabalho fora do lock, não impede `release-deploy.yml@v1`, execução
+manual de Compose, operador ou manutenção, não consulta Registry e não desfaz
+aplicação. O lock só evita sobreposição entre execuções do fluxo novo no mesmo
+destino; ele não é proteção contra o fluxo antigo nem contra uso manual. Também
+não há prova de integridade do 6090 ou do serviço de lock; perder o estado do
+lock não autoriza remover órfão automaticamente.
 
 A prova da implementação futura usa somente fixture, sem produto real, Docker de
 produto, SSH ou host externo. O nome de exemplo é `exemplo`.
@@ -393,10 +474,10 @@ produto, SSH ou host externo. O nome de exemplo é `exemplo`.
 A fixture futura em `fixtures/stack-workflow/` (ainda inexistente neste
 repositório e criada pela tarefa de implementação) deverá conter `release.yaml`,
 `stacks.yaml`, `bundle.tar` com os arquivos versionados, `render/alpha.json`,
-`render/beta.json`, `ss.txt`, `docker.json`, `expected/catalog.yaml` e um `.env`
-local fora do bundle. Ela injeta executáveis simulados de `compose`, `ss` e
-`docker` no `PATH` e executa o instalador comum real; prova a fiação e a ordem,
-não um adaptador de produto.
+`render/beta.json`, `ss.txt`, `docker.json`, `expected/catalog.yaml`, um `.env`
+local fora do bundle e um acesso simulado ao destino. Ela injeta executáveis
+simulados de `compose`, `ss` e `docker` no `PATH` e executa as peças versionadas
+reais dos steps, não um adaptador de produto. Ela prova a fiação e a ordem.
 
 1. `check` com bundle, digest e portas livres: preflight `ok`, resultado válido,
    sem marcador de apply e sem catálogo. `apply` nas mesmas condições grava
@@ -404,12 +485,15 @@ não um adaptador de produto.
    idempotente na segunda execução.
 2. Compose sem `ports` de host (só `expose`), com `ss` e Docker simulados como
    falha: `check` e `apply` seguem sem comparação de portas, mantendo validação,
-   lock, aplicação e catálogo; `ports` inválido continua bloqueando.
+   lock, preparação, aplicação e catálogo; `ports` inválido continua bloqueando.
 3. Pré-checagem recusa digest divergente, bundle ausente ou não regular, digest
-   múltiplo, versão divergente, `mode` inválido, `catalog` em `check`, lock
-   relativo, catálogo dentro do workspace e runner hospedado fora de `test`; sem
-   marcador nem catálogo.
-4. Lock ocupado: segunda chamada sai `75`; instalador e marcador ausentes.
+   múltiplo, versão divergente, `mode` inválido, `catalog` em `check`, ID de
+   destino inválido, catálogo dentro do workspace e runner hospedado fora de
+   `test`; sem marcador, sem catálogo e sem preparar o destino.
+4. Lock: segunda aquisição concorrente falha antes de preparar; preparação e
+   marcador ausentes. Órfão não é removido automaticamente; liberação com
+   comprovante de outro run falha; a limpeza roda mesmo após falha sem mascarar
+   o status.
 5. Render ausente, extra ou duplicado; conflito com listener nativo; conflito
    com publicação só visível no Docker; conflito no mesmo lote; conflito com o
    próprio stack: preflight bloqueia, sem marcador e sem catálogo.
@@ -426,11 +510,14 @@ não um adaptador de produto.
 9. Catálogo: falha de check e falha de verificação deixam o arquivo byte a byte
    igual; sucesso preserva vizinhos e não remove ID ausente do manifesto.
 10. Bundle com travessia, link, duplicata ou entrada ambígua: recusa antes de
-    ler entradas; o staging privado não permanece; nada é renderizado, aplicado
-    ou catalogado. O `.env` local e os profiles efetivos fora do bundle
-    continuam valendo e não são sobrescritos.
+    ler entradas; a árvore privada e os scripts temporários não permanecem; nada
+    é renderizado, aplicado ou catalogado. O `.env` local e os profiles
+    efetivos fora do bundle continuam valendo e não são sobrescritos.
+11. Persistência do lock: após `apply` bem-sucedido, o step 9 libera; após falha
+    forçada, o lock permanece e a execução seguinte falha rápido até intervenção
+    do operador, sem remoção automática.
 
-Prova local da camada, sem host:
+Prova local da camada atual, sem host:
 
 ```bash
 pnpm lint
