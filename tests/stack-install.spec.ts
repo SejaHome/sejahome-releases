@@ -63,6 +63,7 @@ type InstallResult = {
 };
 
 type FixtureOptions = {
+  readonly localEnv?: boolean;
   readonly compose: unknown;
   readonly destination: readonly unknown[];
 };
@@ -134,6 +135,7 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
       '  - id: alpha',
       '    compose: stacks/alpha/compose.yaml',
       '    project: alpha-dev',
+      ...(options.localEnv ? ['    env: app.env'] : []),
       '',
     ].join('\n'),
     'utf8',
@@ -157,6 +159,10 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
     composeBin,
     [
       'printf "compose\\n" >> "$MOCK_COMPOSE_LOG"',
+      ...(options.localEnv ? [
+        'printf "%s\\n" "$@" | grep -Fx -- "$RELEASE_STACK_CONFIG_ROOT/app.env" >/dev/null || exit 42',
+        '[ "$COMPOSE_DISABLE_ENV_FILE" = 1 ] || exit 43',
+      ] : []),
       'cat "$MOCK_COMPOSE_OUTPUT"',
     ].join('\n'),
   );
@@ -329,6 +335,24 @@ test('sem porta de host o coletor não é executado e o check passa', (t) => {
 
   assert.equal(existsSync(fixture.collectorLog), false, 'coletor não deve ser chamado');
   assert.equal(readFileSync(fixture.composeLog, 'utf8'), 'compose\n');
+});
+
+test('env declarado exige configuração local e é passado ao Compose fora do bundle', (t) => {
+  const fixture = makeFixture(t, { localEnv: true, compose: { services: { web: {} } }, destination: [] });
+  const configRoot = join(fixture.dir, 'config');
+  mkdirSync(configRoot);
+  writeFileSync(join(configRoot, 'app.env'), 'COMPOSE_PROFILES=extra\n');
+  const missing = spawnSync(BASH, [fixture.installer], {
+    env: installerEnv(fixture, { RELEASE_STACK_CONFIG_ROOT: '' }), encoding: 'utf8',
+  });
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.match(missing.stderr, /env-root-missing/);
+  assert.equal(existsSync(fixture.composeLog), false);
+  const configured = spawnSync(BASH, [fixture.installer], {
+    env: installerEnv(fixture, { RELEASE_STACK_CONFIG_ROOT: configRoot }), encoding: 'utf8',
+  });
+  assert.equal(configured.status, 0, configured.stderr);
+  assert.equal(readResult(fixture.result).ok, true);
 });
 
 test('bundle alterado após a declaração do digest bloqueia antes do render', (t) => {

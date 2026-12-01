@@ -12,13 +12,19 @@
  *     helper não substitui a validação do produto;
  *   - `compose` e `env` são relativos ao root; caminho absoluto, travessia,
  *     symlink que saia do root e arquivo ausente são recusados;
+ *   - a opção explícita `configRoot` resolve `env` pelo helper
+ *     `stack-target-env.mjs` fora do bundle; ela precisa ser absoluta, existir
+ *     e ficar fora do root do bundle. Com `configRoot`, o `env` declarado nunca
+ *     é lido do tar; sem `configRoot`, a API histórica continua resolvendo
+ *     `env` sob o root para chamadas standalone;
  *   - a chamada usa `--project-directory <root>`, `-f <compose absoluto>`,
  *     `--project-name <project ou id>` e `--env-file <env absoluto>` somente
  *     quando o manifesto declara `env`;
  *   - `profiles` recebidos são repassados apenas como `COMPOSE_PROFILES` no
  *     ambiente do processo filho; `--profile` não é usado, e `COMPOSE_PROFILES`
  *     do processo chamador não é herdado. Profiles declarados no `--env-file`
- *     continuam valendo, como na PoC com Compose v5.3.1;
+ *     local continuam valendo, como na PoC com Compose v5.3.1; o conteúdo do
+ *     arquivo nunca é lido, impresso, copiado ou devolvido;
  *   - o stdout do Compose é apenas interpretado como JSON; nunca é impresso,
  *     e stdout/stderr brutos não entram em erro, resultado ou log;
  *   - o render é devolvido em memória por ID, no formato
@@ -43,6 +49,8 @@ import { spawn } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 
+import { resolveStackTargetEnv } from './stack-target-env.mjs';
+
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
@@ -56,6 +64,7 @@ const ALLOWED_OPTIONS = new Set([
   'root',
   'compose',
   'profiles',
+  'configRoot',
   'timeoutMs',
   'maxOutputBytes',
 ]);
@@ -106,6 +115,7 @@ function loadValidator() {
  *   root: string,
  *   compose?: string,
  *   profiles?: readonly string[],
+ *   configRoot?: string,
  *   timeoutMs?: number,
  *   maxOutputBytes?: number,
  * }} options
@@ -127,6 +137,7 @@ export async function renderStackTargets(options) {
  *   root: string,
  *   compose?: string,
  *   profiles?: readonly string[],
+ *   configRoot?: string,
  *   timeoutMs?: number,
  *   maxOutputBytes?: number,
  * }} options
@@ -158,6 +169,7 @@ export async function planStackTargets(options) {
  *   root: string,
  *   compose?: string,
  *   profiles?: readonly string[],
+ *   configRoot?: string,
  *   timeoutMs?: number,
  *   maxOutputBytes?: number,
  * }} options
@@ -226,7 +238,17 @@ async function buildStackTargetPlan(options) {
     64 * 1024 * 1024,
   );
   const rootDir = resolveRoot(root);
-  const env = Object.freeze(buildChildEnv(profileList));
+  const localMode = Object.hasOwn(options, 'configRoot');
+  const configRoot = options.configRoot === undefined ? undefined : resolveRoot(options.configRoot);
+  if (configRoot !== undefined && isInside(rootDir, configRoot)) {
+    throw new StackTargetRenderError('env-path-escape', 'configuração local não pode estar dentro do bundle');
+  }
+  const childEnv = buildChildEnv(profileList);
+  if (localMode) {
+    delete childEnv.COMPOSE_ENV_FILES;
+    childEnv.COMPOSE_DISABLE_ENV_FILE = '1';
+  }
+  const env = Object.freeze(childEnv);
 
   const validator = await loadValidator();
   let validated;
@@ -253,7 +275,9 @@ async function buildStackTargetPlan(options) {
     const envPath =
       entry.env === undefined
         ? undefined
-        : resolveArtifactFile(rootDir, entry.env, entry.id, 'env');
+        : localMode
+          ? resolveStackTargetEnv({ id: entry.id, env: entry.env, configRoot }).envFile
+          : resolveArtifactFile(rootDir, entry.env, entry.id, 'env');
     const project = entry.project ?? entry.id;
 
     const argv = [

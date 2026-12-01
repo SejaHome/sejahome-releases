@@ -38,8 +38,8 @@
 # `scripts/stack-target-render.mjs`, coletar `ss`/Docker somente quando o lote
 # publica porta de host, rodar a CLI de preflight e registrar o resultado. A
 # árvore de extração é descartada junto com o temporário do instalador.
-# Enquanto o ambiente real não estiver configurado, stack que declarar `env`
-# é recusado: o `.env` do tar nunca é usado como ambiente real.
+# RELEASE_STACK_CONFIG_ROOT aponta para a configuração local quando algum
+# stack declara `env`; o `.env` do tar nunca é usado como ambiente real.
 # Entrada de `ports` inválida nunca é tratada como ausência de publicação: o
 # preflight bloqueia o lote. Todos os conflitos são propagados em stderr e no
 # resultado.

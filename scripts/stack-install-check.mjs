@@ -87,6 +87,7 @@ function readConfig(env) {
     mode: 'check',
     manifestPath: env.RELEASE_MANIFEST,
     workDir: env.RELEASE_WORK_DIR,
+    configRoot: env.RELEASE_STACK_CONFIG_ROOT || undefined,
     version: env.RELEASE_VERSION,
     digest: env.RELEASE_DIGEST,
     bundle: env.RELEASE_BUNDLE,
@@ -344,8 +345,8 @@ async function main(env) {
   } catch {
     return refuseBundle('stack-manifest-invalid', 'manifesto de stacks inválido no bundle verificado');
   }
-  if (existsSync(join(tree, '.env')) || stacks.stacks.some((stack) => stack.env !== undefined)) {
-    return refuseBundle('env-not-configured', 'ambiente local exige configuração explícita; .env do bundle não é usado');
+  if (existsSync(join(tree, '.env'))) {
+    return refuseBundle('bundle-env-not-allowed', '.env do bundle não é aceito');
   }
 
   let rendered;
@@ -353,6 +354,7 @@ async function main(env) {
     rendered = await api.renderStackTargets({
       manifest: stacks,
       root: tree,
+      configRoot: config.configRoot,
       compose: config.compose,
     });
   } catch (error) {
