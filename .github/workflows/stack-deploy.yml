@@ -1,0 +1,569 @@
+name: Stack deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Ambiente de destino (qa, production; test para fixture).
+        required: true
+        type: string
+      manifest:
+        description: release.yaml relativo ao checkout do chamador.
+        required: true
+        type: string
+      stacks:
+        description: release/stacks.yaml declarado pelo chamador; o conteúdo autoritativo vem do bundle.
+        required: true
+        type: string
+      version:
+        description: Versão do release, conferida com o manifesto e o bundle.
+        required: true
+        type: string
+      expected-digest:
+        description: Digest sha256 único do arquivo bundle.
+        required: true
+        type: string
+      bundle:
+        description: Arquivo bundle absoluto no runner, fora do workspace.
+        required: true
+        type: string
+      mode:
+        description: 'check ou apply. apply permanece bloqueado até o runner ser provado como destino.'
+        required: false
+        type: string
+        default: check
+      lock:
+        description: Caminho absoluto do lock de host, fora do workspace.
+        required: true
+        type: string
+      catalog:
+        description: Caminho absoluto do catálogo; vazio não escreve. Só em apply.
+        required: false
+        type: string
+        default: ''
+      config-root:
+        description: Diretório absoluto da configuração local (env real), fora do workspace.
+        required: false
+        type: string
+        default: ''
+      parent:
+        description: Diretório pai absoluto e privado da extração persistente. Só em apply.
+        required: false
+        type: string
+        default: ''
+      assigned-ids:
+        description: JSON array de IDs atribuídos pelo provisionamento confiável. Só em apply.
+        required: false
+        type: string
+        default: ''
+      runs-on:
+        description: Runner do job, em JSON; o padrão hospedado só é aceito com environment test.
+        required: false
+        type: string
+        default: '["ubuntu-latest"]'
+      target-ref:
+        description: Ref do chamador; vazio usa o SHA do evento.
+        required: false
+        type: string
+        default: ''
+      platform-ref:
+        description: SHA completo de 40 hex de SejaHome/sejahome-releases; nunca v1, dev ou tag.
+        required: true
+        type: string
+    outputs:
+      status:
+        description: ok apenas quando o resultado foi validado.
+        value: ${{ jobs.check.outputs.status }}
+      version:
+        description: Versão do release conferida.
+        value: ${{ jobs.check.outputs.version }}
+      digest:
+        description: Digest único conferido.
+        value: ${{ jobs.check.outputs.digest }}
+      mode:
+        description: Modo executado.
+        value: ${{ jobs.check.outputs.mode }}
+      stacks:
+        description: JSON com os IDs declarados no manifesto de stacks.
+        value: ${{ jobs.check.outputs.stacks }}
+      enabled:
+        description: JSON com os IDs habilitados.
+        value: ${{ jobs.check.outputs.enabled }}
+      publications:
+        description: Quantidade de portas de host conferidas.
+        value: ${{ jobs.check.outputs.publications }}
+      catalog:
+        description: Caminho do catálogo escrito; vazio em check.
+        value: ${{ jobs.check.outputs.catalog }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Stack ${{ inputs.mode }} ${{ inputs.environment }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 30
+    outputs:
+      status: ${{ steps.report.outputs.status }}
+      version: ${{ steps.report.outputs.version }}
+      digest: ${{ steps.report.outputs.digest }}
+      mode: ${{ steps.report.outputs.mode }}
+      stacks: ${{ steps.report.outputs.stacks }}
+      enabled: ${{ steps.report.outputs.enabled }}
+      publications: ${{ steps.report.outputs.publications }}
+      catalog: ${{ steps.report.outputs.catalog }}
+    steps:
+      - name: Checkout do chamador
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target-ref || github.sha }}
+          persist-credentials: false
+
+      - name: Checkout imutável da plataforma
+        uses: actions/checkout@v4
+        with:
+          repository: SejaHome/sejahome-releases
+          ref: ${{ inputs.platform-ref }}
+          path: .release-platform
+          persist-credentials: false
+
+      - name: Preparar pnpm do legado
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - name: Preparar Node do legado
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Pré-checagem de entradas, caminhos e runner
+        env:
+          RELEASE_ENV: ${{ inputs.environment }}
+          RELEASE_MODE: ${{ inputs.mode }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          EXPECTED_DIGEST: ${{ inputs.expected-digest }}
+          INPUT_MANIFEST: ${{ inputs.manifest }}
+          INPUT_STACKS: ${{ inputs.stacks }}
+          BUNDLE_PATH: ${{ inputs.bundle }}
+          LOCK_PATH: ${{ inputs.lock }}
+          CATALOG_PATH: ${{ inputs.catalog }}
+          PARENT_PATH: ${{ inputs.parent }}
+          ASSIGNED_IDS: ${{ inputs.assigned-ids }}
+          CONFIG_ROOT: ${{ inputs.config-root }}
+          RUNNER_JSON: ${{ inputs.runs-on }}
+          TARGET_REF: ${{ inputs.target-ref || github.sha }}
+          PLATFORM_REF: ${{ inputs.platform-ref }}
+          PLATFORM_DIR: .release-platform
+        run: |
+          set -euo pipefail
+
+          fail() {
+            printf 'stack-deploy: %s\n' "$1" >&2
+            exit 1
+          }
+
+          workspace=${GITHUB_WORKSPACE%/}
+          outside_workspace() {
+            case "$2" in
+              "$workspace"|"$workspace"/*)
+                fail "$1 precisa ficar fora do workspace"
+                ;;
+            esac
+          }
+          absolute_path() {
+            case "$2" in
+              /*) ;;
+              *) fail "$1 precisa ser absoluto" ;;
+            esac
+          }
+          parent_exists() {
+            local parent=${2%/*}
+            [ -n "$parent" ] || parent=/
+            [ -d "$parent" ] || fail "$1: diretório pai não existe: $parent"
+          }
+          relative_safe() {
+            local value=$1
+            [[ "$value" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "$2 inválido"
+            local IFS=/
+            local -a parts=()
+            read -r -a parts <<<"$value"
+            local part
+            for part in "${parts[@]}"; do
+              [ -n "$part" ] || fail "$2 contém segmento vazio"
+              [ "$part" != '.' ] && [ "$part" != '..' ] \
+                || fail "$2 contém segmento $part"
+            done
+          }
+
+          case "$RELEASE_ENV" in
+            qa|production|test) ;;
+            *) fail "environment inválido: use qa, production ou test" ;;
+          esac
+
+          case "$RELEASE_MODE" in
+            check) ;;
+            apply)
+              fail 'mode=apply ainda não está habilitado: o runner oficial (LXC 6090) não é o host de destino e a interface atual não prova que o job roda nele; use mode=check e habilite apply somente depois dessa prova'
+              ;;
+            *) fail "mode inválido: use check" ;;
+          esac
+
+          [[ -n "$RELEASE_VERSION" ]] || fail 'version ausente'
+          [[ "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || fail 'expected-digest inválido: use sha256: com 64 hex minúsculos'
+          [[ "$PLATFORM_REF" =~ ^[0-9a-f]{40}$ ]] \
+            || fail 'platform-ref precisa ser SHA completo de 40 hex minúsculos'
+          case "$PLATFORM_REF" in
+            v1|dev|main|qa) fail 'platform-ref precisa ser um SHA imutável, não uma tag ou branch' ;;
+          esac
+          [[ -d "$PLATFORM_DIR" ]] || fail 'checkout da plataforma ausente'
+          [[ "$(git -C "$PLATFORM_DIR" rev-parse HEAD)" == "$PLATFORM_REF" ]] \
+            || fail 'checkout da plataforma não corresponde ao platform-ref informado'
+          [[ -n "$(git -C "$PLATFORM_DIR" rev-parse --show-toplevel)" ]] \
+            || fail 'checkout da plataforma não é um repositório Git'
+
+          [[ -n "$TARGET_REF" ]] || fail 'target-ref resolveu para vazio'
+          [[ "$TARGET_REF" =~ ^[A-Za-z0-9._/-]+$ ]] \
+            || fail 'target-ref contém caractere não permitido'
+
+          relative_safe "$INPUT_MANIFEST" 'manifest'
+          relative_safe "$INPUT_STACKS" 'stacks'
+          manifest_path="$workspace/$INPUT_MANIFEST"
+          [ -f "$manifest_path" ] || fail "manifesto ausente: $INPUT_MANIFEST"
+          [ -r "$manifest_path" ] || fail "manifesto ilegível: $INPUT_MANIFEST"
+          [ ! -L "$manifest_path" ] || fail 'manifesto não pode ser symlink'
+
+          absolute_path 'bundle' "$BUNDLE_PATH"
+          outside_workspace 'bundle' "$BUNDLE_PATH"
+          [ ! -L "$BUNDLE_PATH" ] || fail 'bundle não pode ser symlink'
+          [ -f "$BUNDLE_PATH" ] || fail 'bundle precisa ser arquivo regular'
+          [ -r "$BUNDLE_PATH" ] || fail 'bundle precisa ser legível'
+          parent_exists 'bundle' "$BUNDLE_PATH"
+
+          absolute_path 'lock' "$LOCK_PATH"
+          outside_workspace 'lock' "$LOCK_PATH"
+          [ ! -L "$LOCK_PATH" ] || fail 'lock não pode ser symlink'
+          parent_exists 'lock' "$LOCK_PATH"
+
+          for apply_only in CATALOG_PATH PARENT_PATH ASSIGNED_IDS; do
+            if [ -n "${!apply_only}" ]; then
+              fail "${apply_only,,} só é aceito em mode=apply; apply está bloqueado"
+            fi
+          done
+
+          if [ -n "$CONFIG_ROOT" ]; then
+            absolute_path 'config-root' "$CONFIG_ROOT"
+            outside_workspace 'config-root' "$CONFIG_ROOT"
+            [ ! -L "$CONFIG_ROOT" ] || fail 'config-root não pode ser symlink'
+            [ -d "$CONFIG_ROOT" ] || fail 'config-root precisa ser diretório existente'
+            [ -r "$CONFIG_ROOT" ] || fail 'config-root precisa ser legível'
+          fi
+
+          command -v sha256sum >/dev/null 2>&1 || fail 'sha256sum ausente no runner'
+          bundle_digest="sha256:$(sha256sum -- "$BUNDLE_PATH" | awk '{print $1}')"
+          [ "$bundle_digest" = "$EXPECTED_DIGEST" ] \
+            || fail 'sha256 do bundle diverge do expected-digest'
+
+          node - "$RUNNER_JSON" "$RELEASE_ENV" <<'NODE'
+          const raw = process.argv[2] ?? '';
+          const environment = process.argv[3] ?? '';
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            console.error('stack-deploy: runs-on precisa ser JSON válido');
+            process.exit(1);
+          }
+          if (
+            !Array.isArray(parsed) ||
+            parsed.length === 0 ||
+            parsed.some((item) => typeof item !== 'string' || item.trim() === '')
+          ) {
+            console.error('stack-deploy: runs-on precisa ser lista JSON não vazia de labels');
+            process.exit(1);
+          }
+          if (environment !== 'test' && parsed.some((item) => /^ubuntu-(latest|\d)/.test(item))) {
+            console.error('stack-deploy: runner hospedado só é aceito com environment test');
+            process.exit(1);
+          }
+          NODE
+
+          result_dir=$(mktemp -d "${RUNNER_TEMP%/}/stack-deploy.XXXXXX")
+          result_path="$result_dir/result.json"
+          absolute_path 'result' "$result_path"
+          outside_workspace 'result' "$result_path"
+          [ ! -L "$result_path" ] || fail 'result não pode ser symlink'
+          printf 'RELEASE_RESULT=%s\n' "$result_path" >> "$GITHUB_ENV"
+          printf 'RELEASE_MANIFEST=%s\n' "$manifest_path" >> "$GITHUB_ENV"
+
+          {
+            echo '## Stack check'
+            echo ''
+            echo "- ambiente: \`$RELEASE_ENV\`"
+            echo "- modo: \`$RELEASE_MODE\`"
+            echo "- versão: \`$RELEASE_VERSION\`"
+            echo "- digest: \`$EXPECTED_DIGEST\`"
+            echo "- plataforma: \`$PLATFORM_REF\`"
+            echo "- chamador: \`$TARGET_REF\`"
+            echo ''
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Instalar plataforma pelo lockfile
+        working-directory: .release-platform
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --ignore-workspace
+
+      - name: Construir plataforma
+        working-directory: .release-platform
+        run: |
+          set -euo pipefail
+          pnpm build
+
+      - name: Conferir manifesto e digest declarado
+        env:
+          PLATFORM_ROOT: ${{ github.workspace }}/.release-platform
+          EXPECTED_DIGEST: ${{ inputs.expected-digest }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const YAML = require(path.resolve(process.env.PLATFORM_ROOT, 'node_modules/yaml'));
+
+          const manifestPath = process.env.RELEASE_MANIFEST ?? '';
+          const expectedDigest = process.env.EXPECTED_DIGEST ?? '';
+          const expectedVersion = process.env.RELEASE_VERSION ?? '';
+
+          let manifest;
+          try {
+            manifest = YAML.parse(fs.readFileSync(manifestPath, 'utf8'));
+          } catch {
+            console.error('stack-deploy: manifesto inválido');
+            process.exit(1);
+          }
+          if (manifest === null || typeof manifest !== 'object') {
+            console.error('stack-deploy: manifesto inválido');
+            process.exit(1);
+          }
+          if (String(manifest.version) !== expectedVersion) {
+            console.error('stack-deploy: versão do manifesto diverge de version');
+            process.exit(1);
+          }
+          if (!Array.isArray(manifest.artifacts)) {
+            console.error('stack-deploy: manifesto sem artifacts');
+            process.exit(1);
+          }
+          const digests = new Set();
+          for (const artifact of manifest.artifacts) {
+            const digest = artifact && typeof artifact.digest === 'string' ? artifact.digest : '';
+            if (!/^sha256:[0-9a-f]{64}$/.test(digest)) {
+              console.error('stack-deploy: digest de artifact inválido');
+              process.exit(1);
+            }
+            digests.add(digest);
+          }
+          if (digests.size !== 1) {
+            console.error('stack-deploy: manifesto precisa declarar um único digest');
+            process.exit(1);
+          }
+          const [digest] = [...digests];
+          if (digest !== expectedDigest) {
+            console.error('stack-deploy: digest do manifesto diverge de expected-digest');
+            process.exit(1);
+          }
+          NODE
+
+      - name: Check de stacks pelo instalador comum
+        id: install
+        timeout-minutes: 25
+        env:
+          RELEASE_MODE: check
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_DIGEST: ${{ inputs.expected-digest }}
+          RELEASE_BUNDLE: ${{ inputs.bundle }}
+          RELEASE_LOCK: ${{ inputs.lock }}
+          RELEASE_STACK_CATALOG: ${{ inputs.catalog }}
+          RELEASE_STACK_PARENT: ${{ inputs.parent }}
+          RELEASE_STACK_ASSIGNED_IDS: ${{ inputs.assigned-ids }}
+          RELEASE_STACK_CONFIG_ROOT: ${{ inputs.config-root }}
+          PLATFORM_ROOT: ${{ github.workspace }}/.release-platform
+        run: |
+          set -euo pipefail
+          bash "$PLATFORM_ROOT/scripts/stack-install.sh"
+
+      - name: Resumo e saídas sem segredos
+        id: report
+        if: always()
+        env:
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          RELEASE_ENV: ${{ inputs.environment }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          EXPECTED_DIGEST: ${{ inputs.expected-digest }}
+          PLATFORM_REF: ${{ inputs.platform-ref }}
+          TARGET_REF: ${{ inputs.target-ref || github.sha }}
+        run: |
+          set -euo pipefail
+          if ! command -v node >/dev/null 2>&1; then
+            printf '%s\n' 'stack-deploy: node indisponível; resumo omitido' >&2
+            exit 0
+          fi
+          node - <<'NODE'
+          const { appendFileSync, readFileSync } = require('node:fs');
+
+          const clean = (value, max = 200) =>
+            typeof value === 'string'
+              ? value.replace(/[\r\n\t]+/g, ' ').slice(0, max)
+              : '';
+          const lines = [];
+          const push = (line = '') => lines.push(line);
+          const flush = () => {
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
+          };
+          const resultPath = process.env.RELEASE_RESULT ?? '';
+          const outcome = process.env.INSTALL_OUTCOME ?? '';
+
+          push('## Stack check');
+          push('');
+          push(`- ambiente: \`${clean(process.env.RELEASE_ENV, 40)}\``);
+          push(`- versão: \`${clean(process.env.RELEASE_VERSION, 80)}\``);
+          push(`- digest: \`${clean(process.env.EXPECTED_DIGEST, 80)}\``);
+          push(`- plataforma: \`${clean(process.env.PLATFORM_REF, 40)}\``);
+          push(`- chamador: \`${clean(process.env.TARGET_REF, 100)}\``);
+          push('');
+
+          let raw = null;
+          if (resultPath !== '') {
+            try {
+              raw = readFileSync(resultPath, 'utf8');
+            } catch {
+              raw = null;
+            }
+          }
+
+          if (raw === null) {
+            push('- resultado: ausente');
+            flush();
+            if (outcome === 'success') {
+              console.error('stack-deploy: instalador terminou sem resultado');
+              process.exit(1);
+            }
+            process.exit(0);
+          }
+
+          let data;
+          try {
+            data = JSON.parse(raw);
+          } catch {
+            push('- resultado: JSON inválido (conteúdo omitido)');
+            flush();
+            console.error('stack-deploy: resultado do instalador é JSON inválido');
+            process.exit(1);
+          }
+          if (data === null || typeof data !== 'object') {
+            push('- resultado: forma inválida (conteúdo omitido)');
+            flush();
+            console.error('stack-deploy: resultado do instalador tem forma inválida');
+            process.exit(1);
+          }
+
+          const arrays = (value) => Array.isArray(value) ? value.filter((item) => typeof item === 'string') : [];
+          const stacks = arrays(data.stacks);
+          const enabled = arrays(data.enabled);
+          const publications = Number.isInteger(data.publications) ? data.publications : null;
+          const ok = data.status === 'ok' && data.ok === true;
+
+          push(`- status: \`${clean(data.status, 40) || 'desconhecido'}\``);
+          push(`- modo: \`${clean(data.mode, 20) || 'desconhecido'}\``);
+          push(`- stacks: ${stacks.length > 0 ? stacks.map((id) => `\`${clean(id, 80)}\``).join(', ') : 'nenhum'}`);
+          push(`- habilitados: ${enabled.length > 0 ? enabled.map((id) => `\`${clean(id, 80)}\``).join(', ') : 'nenhum'}`);
+          push(`- portas de host conferidas: ${publications === null ? 'desconhecido' : publications}`);
+          if (typeof data.catalog === 'string' && data.catalog !== '') {
+            push(`- catálogo: \`${clean(data.catalog, 200)}\``);
+          } else {
+            push('- catálogo: não escrito');
+          }
+          if (typeof data.reason === 'string' && data.reason !== '') {
+            push('');
+            push(`- motivo: \`${clean(data.reason, 80)}\``);
+          }
+
+          if (Array.isArray(data.blockers) && data.blockers.length > 0) {
+            push('');
+            push('### Bloqueios');
+            push('');
+            for (const blocker of data.blockers.slice(0, 50)) {
+              if (blocker === null || typeof blocker !== 'object') continue;
+              const parts = [];
+              if (typeof blocker.code === 'string' && blocker.code !== '') {
+                parts.push(`código=\`${clean(blocker.code, 80)}\``);
+              }
+              if (typeof blocker.message === 'string' && blocker.message !== '') {
+                parts.push(clean(blocker.message, 200));
+              }
+              if (Number.isInteger(blocker.hostPort)) parts.push(`porta=${blocker.hostPort}`);
+              if (typeof blocker.protocol === 'string' && blocker.protocol !== '') {
+                parts.push(`protocolo=${clean(blocker.protocol, 10)}`);
+              }
+              if (parts.length > 0) push(`- ${parts.join('; ')}`);
+              if (Array.isArray(blocker.requestedBy)) {
+                for (const requester of blocker.requestedBy.slice(0, 20)) {
+                  if (requester === null || typeof requester !== 'object') continue;
+                  const stack = clean(requester.stack, 80);
+                  const service = clean(requester.service, 80);
+                  if (stack !== '' || service !== '') {
+                    push(`  - solicitante: ${stack}${service !== '' ? `/${service}` : ''}`);
+                  }
+                }
+              }
+              if (Array.isArray(blocker.occupants)) {
+                for (const occupant of blocker.occupants.slice(0, 20)) {
+                  if (occupant === null || typeof occupant !== 'object') continue;
+                  const owner = clean(occupant.owner, 100);
+                  const state = clean(occupant.state, 40);
+                  if (owner !== '' || state !== '') {
+                    push(`  - ocupante: ${owner}${state !== '' ? ` (${state})` : ''}`);
+                  }
+                }
+              }
+            }
+          }
+
+          flush();
+
+          if (!ok) {
+            if (outcome === 'success') {
+              console.error('stack-deploy: instalador retornou sucesso sem resultado ok');
+              process.exit(1);
+            }
+            process.exit(0);
+          }
+
+          const requiredStrings = ['status', 'mode', 'version', 'digest'];
+          for (const key of requiredStrings) {
+            if (typeof data[key] !== 'string' || data[key] === '') {
+              console.error(`stack-deploy: resultado sem ${key}`);
+              process.exit(1);
+            }
+          }
+          if (publications === null) {
+            console.error('stack-deploy: resultado sem publications válido');
+            process.exit(1);
+          }
+
+          const output = (key, value) => {
+            appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
+          };
+          output('status', data.status);
+          output('mode', data.mode);
+          output('version', data.version);
+          output('digest', data.digest);
+          output('stacks', JSON.stringify(stacks));
+          output('enabled', JSON.stringify(enabled));
+          output('publications', String(publications));
+          output('catalog', typeof data.catalog === 'string' ? data.catalog : '');
+          NODE
