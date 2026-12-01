@@ -1,0 +1,441 @@
+#!/usr/bin/env bash
+# stack-remote-phase.sh — passos remotos posteriores ao staging, via uma única
+# conexão SSH estrita: `prepare` extrai o runtime confirmado e `cleanup` remove
+# somente o staging comprovado desta execução.
+#
+# Uso: bash scripts/stack-remote-phase.sh prepare|cleanup
+#
+# Contrato (somente ambiente; nada além do step como argumento):
+#   STAGE_REMOTE_DIR               caminho absoluto e canônico do staging criado
+#                                  por stack-stage-remote.sh; basename
+#                                  `stack-stage.` + 8 caracteres alfanuméricos.
+#   STAGE_EXEC_TOKEN               token de posse desta execução, 32..64
+#                                  hexadecimais minúsculos, gerado pelo
+#                                  workflow. O `prepare` grava o marcador
+#                                  `.stage.exec` (0600) no staging; o `cleanup`
+#                                  só age quando o marcador confere.
+#   RELEASE_RUNTIME_SHA256         (somente prepare) sha256 esperado do
+#                                  `runtime.tar` do staging, 64 hexadecimais
+#                                  minúsculos, informado explicitamente pelo
+#                                  workflow. Nenhum digest interno ao tar é
+#                                  consultado.
+#   TARGET_SSH_HOST                IP/nome do destino.
+#   TARGET_SSH_PORT                1..65535.
+#   TARGET_SSH_USER                usuário do destino.
+#   TARGET_SSH_KNOWN_HOSTS         known_hosts absoluto, regular, não symlink.
+#   TARGET_SSH_IDENTITY            chave privada absoluta, regular, não symlink.
+#   TARGET_SSH_EXPECTED_HOSTNAME   hostname exato conferido no destino.
+#
+# Protocolo:
+#   - o staging é validado no destino antes de qualquer ação: caminho absoluto
+#     e canônico, basename `stack-stage.XXXXXXXX`, não symlink, diretório do
+#     usuário atual e modo 0700;
+#   - `prepare` copia nada e recebe nada por stdin: confere o sha256 do
+#     `runtime.tar` já recebido pelo staging contra RELEASE_RUNTIME_SHA256,
+#     recusa membros absolutos ou com `..` e extrai o tar (digest confiável,
+#     produzido localmente) num subdiretório novo `runtime.XXXXXXXX` 0700 sob o
+#     staging, preservando links relativos internos; links simbólicos absolutos
+#     são recusados. Não executa apply, check, bundle do produto nem conteúdo
+#     do runtime; em falha, remove apenas o subdiretório que criou;
+#   - `cleanup` exige o marcador `.stage.exec` regular, não symlink, 0600, do
+#     usuário atual e com o token desta execução; só então remove o staging
+#     validado. Não aceita caminho nem comando arbitrário do chamador;
+#   - o comando remoto é literal e fixo por step; os únicos valores
+#     interpolados são hostname esperado, staging validado e digest ou token
+#     validados. Sem argv livre, `eval`, `source` ou configuração SSH local
+#     (`-F /dev/null`);
+#   - em sucesso, `prepare` imprime somente o caminho absoluto do diretório de
+#     runtime (uma linha, validado localmente); `cleanup` não imprime nada.
+#     Diagnóstico vai para stderr.
+#
+# Códigos de saída:
+#   0   step remoto concluído
+#   64  uso/configuração inválida
+#   65  step remoto ou validação do protocolo falhou
+#   66  entrada ausente, ilegível ou de tipo recusado
+#   69  dependência ausente (ssh)
+#
+# Não usa rede além da única conexão SSH autorizada e não executa Docker,
+# Compose, produto, apply ou check.
+
+set -euo pipefail
+umask 077
+
+SCRIPT_NAME=stack-remote-phase
+
+usage_error() {
+  printf '%s\n' "$SCRIPT_NAME: $1" >&2
+  printf '%s\n' \
+    "uso: bash $0 prepare|cleanup (configure STAGE_* e TARGET_SSH_* no ambiente)" >&2
+  exit 64
+}
+
+fail() {
+  local code=$1
+  shift
+  printf '%s\n' "$SCRIPT_NAME: $*" >&2
+  exit "$code"
+}
+
+require_value() {
+  local name=$1
+  [ -n "${!name:-}" ] || usage_error "$name ausente"
+}
+
+has_control() {
+  case "$1" in
+    *$'\n'*|*$'\r'*|*$'\t'*) return 0 ;;
+  esac
+  return 1
+}
+
+check_input_file() {
+  local name=$1 path=$2
+  case "$path" in
+    /*) ;;
+    *) fail 64 "$name precisa ser absoluto" ;;
+  esac
+  has_control "$path" && fail 64 "$name contém caractere de controle"
+  [ ! -L "$path" ] || fail 66 "$name não pode ser symlink"
+  [ -f "$path" ] || fail 66 "$name precisa ser arquivo regular"
+  [ -r "$path" ] || fail 66 "$name precisa ser legível"
+}
+
+# Caminho remoto: absoluto, canônico e no padrão de staging.
+check_stage_dir() {
+  local path=$1
+  case "$path" in
+    /*) ;;
+    *) usage_error 'STAGE_REMOTE_DIR precisa ser absoluto' ;;
+  esac
+  has_control "$path" && usage_error 'STAGE_REMOTE_DIR contém caractere de controle'
+  [ "${#path}" -le 4096 ] || usage_error 'STAGE_REMOTE_DIR excede 4096 caracteres'
+  [[ "$path" =~ ^/[A-Za-z0-9._/-]+$ ]] || usage_error 'STAGE_REMOTE_DIR inválido'
+  case "$path" in
+    *//*|*/|*/.|*/..|*/./*|*/../*) usage_error 'STAGE_REMOTE_DIR não é canônico' ;;
+  esac
+  [[ "${path##*/}" =~ ^stack-stage\.[A-Za-z0-9]{8}$ ]] \
+    || usage_error 'STAGE_REMOTE_DIR fora do padrão stack-stage.XXXXXXXX'
+}
+
+step=${1:-}
+case "$step" in
+  prepare|cleanup) ;;
+  *) usage_error 'step remoto precisa ser prepare ou cleanup' ;;
+esac
+[ "$#" -eq 1 ] || usage_error "este helper aceita somente o step"
+
+command -v ssh >/dev/null 2>&1 || fail 69 'dependência ausente: ssh'
+
+require_value STAGE_REMOTE_DIR
+require_value STAGE_EXEC_TOKEN
+require_value TARGET_SSH_HOST
+require_value TARGET_SSH_PORT
+require_value TARGET_SSH_USER
+require_value TARGET_SSH_KNOWN_HOSTS
+require_value TARGET_SSH_IDENTITY
+require_value TARGET_SSH_EXPECTED_HOSTNAME
+
+[[ "$TARGET_SSH_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]] \
+  || usage_error 'TARGET_SSH_HOST inválido: use IP ou nome, sem opções nem espaços'
+[ "${#TARGET_SSH_HOST}" -le 253 ] || usage_error 'TARGET_SSH_HOST excede 253 caracteres'
+[[ "$TARGET_SSH_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || usage_error 'TARGET_SSH_PORT inválido'
+[ "$TARGET_SSH_PORT" -le 65535 ] || usage_error 'TARGET_SSH_PORT precisa estar entre 1 e 65535'
+[[ "$TARGET_SSH_USER" =~ ^[A-Za-z_][A-Za-z0-9._-]{0,31}$ ]] \
+  || usage_error 'TARGET_SSH_USER inválido'
+[[ "$TARGET_SSH_EXPECTED_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
+  || usage_error 'TARGET_SSH_EXPECTED_HOSTNAME inválido'
+[ "${#TARGET_SSH_EXPECTED_HOSTNAME}" -le 253 ] \
+  || usage_error 'TARGET_SSH_EXPECTED_HOSTNAME excede 253 caracteres'
+
+check_stage_dir "$STAGE_REMOTE_DIR"
+[[ "$STAGE_EXEC_TOKEN" =~ ^[0-9a-f]{32,64}$ ]] \
+  || usage_error 'STAGE_EXEC_TOKEN inválido: use 32..64 hexadecimais minúsculos'
+
+check_input_file TARGET_SSH_KNOWN_HOSTS "$TARGET_SSH_KNOWN_HOSTS"
+check_input_file TARGET_SSH_IDENTITY "$TARGET_SSH_IDENTITY"
+
+payload_arg=$STAGE_EXEC_TOKEN
+if [ "$step" = prepare ]; then
+  require_value RELEASE_RUNTIME_SHA256
+  [[ "$RELEASE_RUNTIME_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+    || usage_error 'RELEASE_RUNTIME_SHA256 inválido: use 64 hexadecimais minúsculos'
+  payload_arg=$RELEASE_RUNTIME_SHA256
+fi
+
+# Validação comum do staging no destino, literal em cada script remoto.
+read -r -d '' REMOTE_STAGE_CHECK <<'REMOTE' || true
+validate_stage() {
+  st=$1
+  case "$st" in
+    /*) ;;
+    *) echo 'stack-remote-phase: staging precisa ser absoluto' >&2; exit 65 ;;
+  esac
+  case "$st" in
+    *//*|*/|*/.|*/..|*/./*|*/../*)
+      echo 'stack-remote-phase: staging não é canônico' >&2; exit 65 ;;
+  esac
+  case "$st" in
+    *[!A-Za-z0-9._/-]*)
+      echo 'stack-remote-phase: staging com caracteres inválidos' >&2; exit 65 ;;
+  esac
+  base=${st##*/}
+  case "$base" in
+    stack-stage.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) ;;
+    *) echo 'stack-remote-phase: staging fora do padrão stack-stage.XXXXXXXX' >&2; exit 65 ;;
+  esac
+  if [ -L "$st" ] || [ ! -d "$st" ]; then
+    echo 'stack-remote-phase: staging ausente, não diretório ou symlink' >&2
+    exit 65
+  fi
+  uid=$(id -u) || {
+    echo 'stack-remote-phase: id indisponível no destino' >&2
+    exit 65
+  }
+  owner=$(stat -c '%u' "$st") || {
+    echo 'stack-remote-phase: falha ao conferir dono do staging' >&2
+    exit 65
+  }
+  if [ "$owner" != "$uid" ]; then
+    echo 'stack-remote-phase: staging não pertence ao usuário atual' >&2
+    exit 65
+  fi
+  mode=$(stat -c '%a' "$st") || {
+    echo 'stack-remote-phase: falha ao conferir permissões do staging' >&2
+    exit 65
+  }
+  if [ "$mode" != '700' ]; then
+    echo 'stack-remote-phase: staging não está privado (0700)' >&2
+    exit 65
+  fi
+}
+REMOTE
+
+remote_script=$(cat <<'REMOTE'
+set -eu
+umask 077
+expected=$1
+stage=$2
+expected_sha=$3
+actual=$(hostname) || {
+  echo 'stack-remote-phase: hostname indisponível no destino' >&2
+  exit 65
+}
+if [ "$actual" != "$expected" ]; then
+  echo 'stack-remote-phase: hostname do destino diverge do esperado' >&2
+  exit 65
+fi
+REMOTE
+)
+remote_script+=$'\n'"$REMOTE_STAGE_CHECK"$'\n'
+remote_script+=$(cat <<'REMOTE'
+validate_stage "$stage"
+archive="$stage/runtime.tar"
+if [ -L "$archive" ] || [ ! -f "$archive" ] || [ ! -s "$archive" ]; then
+  echo 'stack-remote-phase: runtime.tar ausente ou inválido no staging' >&2
+  exit 65
+fi
+if ! command -v sha256sum >/dev/null 2>&1; then
+  echo 'stack-remote-phase: sha256sum indisponível no destino' >&2
+  exit 65
+fi
+actual_sha_output=$(sha256sum -- "$archive") || {
+  echo 'stack-remote-phase: falha ao calcular o sha256 do runtime' >&2
+  exit 65
+}
+actual_sha=${actual_sha_output%% *}
+if [ "$actual_sha" != "$expected_sha" ]; then
+  echo 'stack-remote-phase: sha256 do runtime diverge do esperado' >&2
+  exit 65
+fi
+members=$(tar -tf "$archive") || {
+  echo 'stack-remote-phase: falha ao listar o runtime.tar' >&2
+  exit 65
+}
+if printf '%s\n' "$members" | awk '
+  { n = $0
+    if (n == "" || substr(n, 1, 1) == "/") bad = 1
+    k = split(n, part, "/")
+    for (i = 1; i <= k; i++) if (part[i] == ".." || part[i] == ".") bad = 1 }
+  END { exit bad ? 0 : 1 }
+'; then
+  echo 'stack-remote-phase: runtime.tar com membros fora do padrão' >&2
+  exit 65
+fi
+rt=$(mktemp -d "$stage/runtime.XXXXXXXX") || {
+  echo 'stack-remote-phase: não foi possível criar diretório do runtime' >&2
+  exit 65
+}
+rt_keep=0
+cleanup_rt() {
+  if [ "$rt_keep" != 1 ]; then
+    rm -rf -- "$rt" 2>/dev/null || true
+  fi
+}
+trap cleanup_rt EXIT
+trap 'exit 1' HUP INT TERM
+if ! tar -x -f "$archive" -C "$rt" --no-same-owner --no-same-permissions; then
+  echo 'stack-remote-phase: falha ao extrair o runtime' >&2
+  exit 65
+fi
+if ! find "$rt" -type l -exec sh -c '
+  for l do
+    t=$(readlink -- "$l") || exit 65
+    case "$t" in /*) exit 1 ;; esac
+  done
+' sh {} +; then
+  echo 'stack-remote-phase: runtime com link absoluto recusado' >&2
+  exit 65
+fi
+uid=$(id -u) || {
+  echo 'stack-remote-phase: id indisponível no destino' >&2
+  exit 65
+}
+rt_owner=$(stat -c '%u' "$rt") || {
+  echo 'stack-remote-phase: falha ao conferir dono do runtime' >&2
+  exit 65
+}
+rt_mode=$(stat -c '%a' "$rt") || {
+  echo 'stack-remote-phase: falha ao conferir permissões do runtime' >&2
+  exit 65
+}
+if [ "$rt_owner" != "$uid" ] || [ "$rt_mode" != '700' ]; then
+  echo 'stack-remote-phase: diretório do runtime não é privado do usuário' >&2
+  exit 65
+fi
+marker_tmp=$(mktemp "$stage/.stage.exec.XXXXXXXX") || {
+  echo 'stack-remote-phase: não foi possível criar o marcador' >&2
+  exit 65
+}
+printf '%s\n' "$4" > "$marker_tmp" || {
+  echo 'stack-remote-phase: falha ao gravar o marcador' >&2
+  exit 65
+}
+chmod 600 "$marker_tmp" || {
+  echo 'stack-remote-phase: falha ao proteger o marcador' >&2
+  exit 65
+}
+mv -f -- "$marker_tmp" "$stage/.stage.exec" || {
+  echo 'stack-remote-phase: falha ao publicar o marcador' >&2
+  exit 65
+}
+rt_keep=1
+printf '%s\n' "$rt"
+REMOTE
+)
+
+cleanup_script=$(cat <<'REMOTE'
+set -eu
+umask 077
+expected=$1
+stage=$2
+expected_token=$3
+actual=$(hostname) || {
+  echo 'stack-remote-phase: hostname indisponível no destino' >&2
+  exit 65
+}
+if [ "$actual" != "$expected" ]; then
+  echo 'stack-remote-phase: hostname do destino diverge do esperado' >&2
+  exit 65
+fi
+REMOTE
+)
+cleanup_script+=$'\n'"$REMOTE_STAGE_CHECK"$'\n'
+cleanup_script+=$(cat <<'REMOTE'
+validate_stage "$stage"
+marker="$stage/.stage.exec"
+if [ -L "$marker" ] || [ ! -f "$marker" ] || [ ! -s "$marker" ]; then
+  echo 'stack-remote-phase: marcador de posse ausente no staging' >&2
+  exit 65
+fi
+uid=$(id -u) || {
+  echo 'stack-remote-phase: id indisponível no destino' >&2
+  exit 65
+}
+marker_owner=$(stat -c '%u' "$marker") || {
+  echo 'stack-remote-phase: falha ao conferir dono do marcador' >&2
+  exit 65
+}
+marker_mode=$(stat -c '%a' "$marker") || {
+  echo 'stack-remote-phase: falha ao conferir permissões do marcador' >&2
+  exit 65
+}
+if [ "$marker_owner" != "$uid" ] || [ "$marker_mode" != '600' ]; then
+  echo 'stack-remote-phase: marcador não é privado do usuário' >&2
+  exit 65
+fi
+got_token=$(cat "$marker") || {
+  echo 'stack-remote-phase: falha ao ler o marcador' >&2
+  exit 65
+}
+if [ "$got_token" != "$expected_token" ]; then
+  echo 'stack-remote-phase: marcador de posse não confere' >&2
+  exit 65
+fi
+rm -rf -- "$stage" || {
+  echo 'stack-remote-phase: falha ao remover o staging' >&2
+  exit 65
+}
+REMOTE
+)
+
+quote_single() {
+  local value=$1
+  value=${value//\'/\'\\\'\'}
+  printf "'%s'" "$value"
+}
+
+if [ "$step" = prepare ]; then
+  remote_command="sh -c $(quote_single "$remote_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$payload_arg") $(quote_single "$STAGE_EXEC_TOKEN")"
+else
+  remote_command="sh -c $(quote_single "$cleanup_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$payload_arg")"
+fi
+
+ssh_options=(
+  -F /dev/null
+  -o BatchMode=yes
+  -o StrictHostKeyChecking=yes
+  -o "UserKnownHostsFile=$TARGET_SSH_KNOWN_HOSTS"
+  -o GlobalKnownHostsFile=/dev/null
+  -o IdentitiesOnly=yes
+  -o IdentityAgent=none
+  -o PreferredAuthentications=publickey
+  -o PasswordAuthentication=no
+  -o KbdInteractiveAuthentication=no
+  -o HostbasedAuthentication=no
+  -o ProxyCommand=none
+  -o ProxyJump=none
+  -o UpdateHostKeys=no
+  -o ConnectTimeout=10
+  -i "$TARGET_SSH_IDENTITY"
+  -p "$TARGET_SSH_PORT"
+)
+
+if [ "$step" = cleanup ]; then
+  LC_ALL=C ssh "${ssh_options[@]}" -- \
+    "$TARGET_SSH_USER@$TARGET_SSH_HOST" "$remote_command" </dev/null \
+    || fail 65 'cleanup remoto falhou; nada além do staging comprovado foi tocado'
+  exit 0
+fi
+
+if ! runtime_dir=$(LC_ALL=C ssh "${ssh_options[@]}" -- \
+    "$TARGET_SSH_USER@$TARGET_SSH_HOST" "$remote_command" </dev/null); then
+  fail 65 'prepare remoto falhou; runtime não foi extraído'
+fi
+
+case "$runtime_dir" in
+  /*) ;;
+  *) fail 65 'protocolo remoto devolveu caminho não absoluto' ;;
+esac
+has_control "$runtime_dir" && fail 65 'protocolo remoto devolveu caminho inválido'
+[[ "$runtime_dir" =~ ^/[A-Za-z0-9._/-]+$ ]] \
+  || fail 65 'protocolo remoto devolveu caminho inválido'
+case "$runtime_dir" in
+  *//*|*/|*/.|*/..|*/./*|*/../*) fail 65 'protocolo remoto devolveu caminho não canônico' ;;
+esac
+[ "${runtime_dir%/*}" = "$STAGE_REMOTE_DIR" ] \
+  || fail 65 'protocolo remoto devolveu diretório fora do staging'
+[[ "${runtime_dir##*/}" =~ ^runtime\.[A-Za-z0-9]{8}$ ]] \
+  || fail 65 'protocolo remoto devolveu caminho fora do padrão de runtime'
+
+printf '%s\n' "$runtime_dir"
