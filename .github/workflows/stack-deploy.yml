@@ -52,6 +52,46 @@ on:
         required: false
         type: string
         default: ''
+      target-ssh-host:
+        description: >-
+          Opt-in. Host de conexão do destino para a prova de identidade por SSH
+          (IP ou nome, sem opções). Vazio desabilita a prova; os seis campos
+          target-ssh-* precisam ser informados juntos.
+        required: false
+        type: string
+        default: ''
+      target-ssh-port:
+        description: Opt-in. Porta SSH do destino, 1 a 65535; obrigatória com target-ssh-host.
+        required: false
+        type: string
+        default: ''
+      target-ssh-user:
+        description: Opt-in. Usuário SSH do destino; obrigatório com target-ssh-host.
+        required: false
+        type: string
+        default: ''
+      target-ssh-known-hosts:
+        description: >-
+          Opt-in. Caminho absoluto do known_hosts já provisionado no runner, fora
+          do workspace, contendo a chave do destino para o host/porta informados.
+          O workflow não cria, copia nem altera o arquivo.
+        required: false
+        type: string
+        default: ''
+      target-ssh-identity:
+        description: >-
+          Opt-in. Caminho absoluto da chave privada já provisionada no runner,
+          fora do workspace. Nenhum caminho padrão é inferido.
+        required: false
+        type: string
+        default: ''
+      target-ssh-expected-hostname:
+        description: >-
+          Opt-in. Hostname exato esperado na resposta ao comando fixo `hostname`.
+          Prova apenas a identidade do host; não valida portas remotas.
+        required: false
+        type: string
+        default: ''
       catalog:
         description: Caminho absoluto do catálogo; vazio não escreve. Só em apply.
         required: false
@@ -422,6 +462,117 @@ jobs:
             process.exit(1);
           }
           NODE
+
+      - name: Verificar identidade do destino por SSH (hostname)
+        id: target-identity
+        if: >-
+          inputs['target-ssh-host'] != '' ||
+          inputs['target-ssh-port'] != '' ||
+          inputs['target-ssh-user'] != '' ||
+          inputs['target-ssh-known-hosts'] != '' ||
+          inputs['target-ssh-identity'] != '' ||
+          inputs['target-ssh-expected-hostname'] != ''
+        timeout-minutes: 2
+        env:
+          CALLER_PRIVATE: ${{ github.event.repository.private }}
+          TARGET_SSH_HOST: ${{ inputs['target-ssh-host'] }}
+          TARGET_SSH_PORT: ${{ inputs['target-ssh-port'] }}
+          TARGET_SSH_USER: ${{ inputs['target-ssh-user'] }}
+          TARGET_SSH_KNOWN_HOSTS: ${{ inputs['target-ssh-known-hosts'] }}
+          TARGET_SSH_IDENTITY: ${{ inputs['target-ssh-identity'] }}
+          TARGET_SSH_EXPECTED_HOSTNAME: ${{ inputs['target-ssh-expected-hostname'] }}
+          WORKSPACE_DIR: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          fail() {
+            printf 'stack-deploy: %s\n' "$1" >&2
+            exit 1
+          }
+          [ "${CALLER_PRIVATE:-}" = true ] || fail 'SSH remoto exige um repositório chamador privado'
+          absolute_path() {
+            case "$2" in
+              /*) ;;
+              *) fail "$1 precisa ser absoluto" ;;
+            esac
+          }
+          outside_workspace() {
+            local ws=${WORKSPACE_DIR%/}
+            [ -n "$ws" ] || fail 'workspace ausente'
+            case "$2" in
+              "$ws"|"$ws"/*) fail "$1 precisa ficar fora do workspace" ;;
+            esac
+          }
+          regular_readable() {
+            [ ! -L "$2" ] || fail "$1 não pode ser symlink"
+            [ -f "$2" ] || fail "$1 precisa ser arquivo regular"
+            [ -r "$2" ] || fail "$1 precisa ser legível"
+          }
+
+          [ -n "$TARGET_SSH_HOST" ] \
+            || fail 'target-ssh-host ausente: informe os seis campos target-ssh-* juntos'
+          [ -n "$TARGET_SSH_PORT" ] \
+            || fail 'target-ssh-port ausente: informe os seis campos target-ssh-* juntos'
+          [ -n "$TARGET_SSH_USER" ] \
+            || fail 'target-ssh-user ausente: informe os seis campos target-ssh-* juntos'
+          [ -n "$TARGET_SSH_KNOWN_HOSTS" ] \
+            || fail 'target-ssh-known-hosts ausente: informe os seis campos target-ssh-* juntos'
+          [ -n "$TARGET_SSH_IDENTITY" ] \
+            || fail 'target-ssh-identity ausente: informe os seis campos target-ssh-* juntos'
+          [ -n "$TARGET_SSH_EXPECTED_HOSTNAME" ] \
+            || fail 'target-ssh-expected-hostname ausente: informe os seis campos target-ssh-* juntos'
+
+          [[ "$TARGET_SSH_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]] \
+            || fail 'target-ssh-host inválido: use IP ou nome, sem opções nem espaços'
+          [ "${#TARGET_SSH_HOST}" -le 253 ] || fail 'target-ssh-host excede 253 caracteres'
+          [[ "$TARGET_SSH_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || fail 'target-ssh-port inválido'
+          [ "$TARGET_SSH_PORT" -le 65535 ] || fail 'target-ssh-port precisa estar entre 1 e 65535'
+          [[ "$TARGET_SSH_USER" =~ ^[A-Za-z_][A-Za-z0-9._-]{0,31}$ ]] \
+            || fail 'target-ssh-user inválido'
+          [[ "$TARGET_SSH_EXPECTED_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
+            || fail 'target-ssh-expected-hostname inválido'
+          [ "${#TARGET_SSH_EXPECTED_HOSTNAME}" -le 253 ] \
+            || fail 'target-ssh-expected-hostname excede 253 caracteres'
+
+          absolute_path 'target-ssh-known-hosts' "$TARGET_SSH_KNOWN_HOSTS"
+          outside_workspace 'target-ssh-known-hosts' "$TARGET_SSH_KNOWN_HOSTS"
+          regular_readable 'target-ssh-known-hosts' "$TARGET_SSH_KNOWN_HOSTS"
+          absolute_path 'target-ssh-identity' "$TARGET_SSH_IDENTITY"
+          outside_workspace 'target-ssh-identity' "$TARGET_SSH_IDENTITY"
+          regular_readable 'target-ssh-identity' "$TARGET_SSH_IDENTITY"
+
+          command -v ssh >/dev/null 2>&1 || fail 'ssh ausente no runner'
+          ssh_options=(
+            -F /dev/null
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$TARGET_SSH_KNOWN_HOSTS"
+            -o GlobalKnownHostsFile=/dev/null
+            -o IdentitiesOnly=yes
+            -o IdentityAgent=none
+            -o PreferredAuthentications=publickey
+            -o PasswordAuthentication=no
+            -o KbdInteractiveAuthentication=no
+            -o HostbasedAuthentication=no
+            -o ProxyCommand=none
+            -o ProxyJump=none
+            -o UpdateHostKeys=no
+            -o ConnectTimeout=10
+            -i "$TARGET_SSH_IDENTITY"
+            -p "$TARGET_SSH_PORT"
+          )
+          actual_hostname=$(LC_ALL=C ssh "${ssh_options[@]}" -- \
+            "$TARGET_SSH_USER@$TARGET_SSH_HOST" hostname) \
+            || fail 'falha ao consultar hostname do destino por SSH'
+          [ "$actual_hostname" = "$TARGET_SSH_EXPECTED_HOSTNAME" ] \
+            || fail 'hostname do destino diverge do target-ssh-expected-hostname'
+          printf 'stack-deploy: identidade do destino %s@%s:%s confirmada\n' \
+            "$TARGET_SSH_USER" "$TARGET_SSH_HOST" "$TARGET_SSH_PORT" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Bloquear check local quando o destino é remoto
+        if: steps.target-identity.outcome == 'success'
+        run: |
+          echo 'O destino SSH foi verificado, mas o check remoto ainda não está integrado.' >&2
+          exit 1
 
       - name: Adquirir lock persistente do runner
         id: runner-lock
