@@ -25,6 +25,9 @@
  */
 
 import { spawnSync } from 'node:child_process';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { existsSync } from 'node:fs';
 import { writeFileSync } from 'node:fs';
 
 const COLLECT_TIMEOUT_MS = 120_000;
@@ -62,7 +65,7 @@ function readConfig(env) {
   const required = [
     'RELEASE_LOCK',
     'RELEASE_MANIFEST',
-    'RELEASE_STACKS',
+    'RELEASE_WORK_DIR',
     'RELEASE_VERSION',
     'RELEASE_DIGEST',
     'RELEASE_BUNDLE',
@@ -75,6 +78,7 @@ function readConfig(env) {
   if ((env.RELEASE_STACK_CATALOG ?? '') !== '') {
     throw new UsageError('RELEASE_STACK_CATALOG precisa ficar vazio em mode=check');
   }
+  if (env.RELEASE_STACKS) throw new UsageError('manifesto de stacks externo recusado');
   if ((env.RENDER_JSON ?? '') !== '' || (env.DESTINATION_JSON ?? '') !== '') {
     throw new UsageError('render e inventário são internos; JSON externo é recusado');
   }
@@ -82,7 +86,7 @@ function readConfig(env) {
   return {
     mode: 'check',
     manifestPath: env.RELEASE_MANIFEST,
-    stacksPath: env.RELEASE_STACKS,
+    workDir: env.RELEASE_WORK_DIR,
     version: env.RELEASE_VERSION,
     digest: env.RELEASE_DIGEST,
     bundle: env.RELEASE_BUNDLE,
@@ -283,10 +287,9 @@ async function main(env) {
     throw error;
   }
 
-  let stacks;
+  let stacks = { stacks: [] };
   let release;
   try {
-    stacks = api.loadStackProductFile(config.stacksPath);
     release = api.loadManifestFile(config.manifestPath);
   } catch {
     const payload = refusedResult(config, { stacks: [] }, {
@@ -312,11 +315,44 @@ async function main(env) {
     return 1;
   }
 
+  function refuseBundle(code, message) {
+    const payload = refusedResult(config, stacks, {
+      reason: 'bundle-refused',
+      blockers: [simpleBlocker(code, message)],
+    });
+    reportRefusal(payload.blockers);
+    return writeResult(config.resultPath, payload) ? 1 : 70;
+  }
+  const digests = new Set(release.artifacts.map((artifact) => artifact.digest));
+  if (!/^sha256:[a-f0-9]{64}$/.test(config.digest) ||
+      digests.size !== 1 || !digests.has(config.digest)) {
+    return refuseBundle('digest-mismatch', 'digest único esperado não corresponde ao manifesto');
+  }
+  const bundleTool = fileURLToPath(new URL('./stack-target-bundle.py', import.meta.url));
+  const extraction = spawnSync('python3', [
+    bundleTool, '--bundle', config.bundle, '--sha256', config.digest,
+    '--parent', config.workDir,
+  ], { encoding: 'utf8', timeout: 120_000, maxBuffer: 65_536 });
+  if (extraction.status !== 0) {
+    return refuseBundle('bundle-verification-failed', 'bundle não pôde ser verificado e extraído');
+  }
+  let tree;
+  try {
+    ({ tree } = JSON.parse(extraction.stdout));
+    if (typeof tree !== 'string' || dirname(tree) !== config.workDir) throw new Error();
+    stacks = api.loadStackProductFile(join(tree, 'release', 'stacks.yaml'));
+  } catch {
+    return refuseBundle('stack-manifest-invalid', 'manifesto de stacks inválido no bundle verificado');
+  }
+  if (existsSync(join(tree, '.env')) || stacks.stacks.some((stack) => stack.env !== undefined)) {
+    return refuseBundle('env-not-configured', 'ambiente local exige configuração explícita; .env do bundle não é usado');
+  }
+
   let rendered;
   try {
     rendered = await api.renderStackTargets({
       manifest: stacks,
-      root: config.bundle,
+      root: tree,
       compose: config.compose,
     });
   } catch (error) {

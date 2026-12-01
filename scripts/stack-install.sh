@@ -11,11 +11,14 @@
 #                                 `apply` é sempre recusado neste recorte.
 #   RELEASE_LOCK                  lock absoluto do host. Obrigatório.
 #   RELEASE_MANIFEST              release.yaml do chamador. Obrigatório.
-#   RELEASE_STACKS                release/stacks.yaml. Obrigatório.
+#   RELEASE_STACKS                precisa ficar vazio: `release/stacks.yaml`
+#                                 vem do bundle tar, não de caminho externo.
 #   RELEASE_VERSION               versão esperada; igual à do manifesto.
-#   RELEASE_DIGEST                digest `sha256:` esperado.
-#   RELEASE_BUNDLE                root absoluto do bundle; os caminhos do
-#                                 manifesto de stacks são relativos a ele.
+#   RELEASE_DIGEST                digest `sha256:` esperado do arquivo tar.
+#   RELEASE_BUNDLE                arquivo tar regular (não symlink) absoluto
+#                                 do bundle; os caminhos do manifesto de
+#                                 stacks extraído são relativos à árvore
+#                                 privada da extração.
 #   RELEASE_RESULT                caminho absoluto do resultado JSON.
 #   RELEASE_STACK_CATALOG         precisa ficar vazio em `check`.
 #   RELEASE_STACK_COMPOSE         executável do Compose (padrão: docker).
@@ -27,9 +30,16 @@
 # RENDER_JSON e DESTINATION_JSON do chamador são recusados: o render e o
 # inventário são produzidos internamente, nunca substituídos por JSON externo.
 #
-# Ordem: validar entradas, adquirir `scripts/stack-target-lock.sh`, renderizar
-# com `scripts/stack-target-render.mjs`, coletar `ss`/Docker somente quando o
-# lote publica porta de host, rodar a CLI de preflight e registrar o resultado.
+# Ordem: validar entradas, adquirir `scripts/stack-target-lock.sh`, validar
+# manifesto e digest declarado, extrair o tar com
+# `scripts/stack-target-bundle.py` — que confere o sha256 declarado antes de
+# extrair — para uma árvore privada dentro de RELEASE_WORK_DIR, carregar
+# `release/stacks.yaml` dessa árvore, renderizar com
+# `scripts/stack-target-render.mjs`, coletar `ss`/Docker somente quando o lote
+# publica porta de host, rodar a CLI de preflight e registrar o resultado. A
+# árvore de extração é descartada junto com o temporário do instalador.
+# Enquanto o ambiente real não estiver configurado, stack que declarar `env`
+# é recusado: o `.env` do tar nunca é usado como ambiente real.
 # Entrada de `ports` inválida nunca é tratada como ausência de publicação: o
 # preflight bloqueia o lote. Todos os conflitos são propagados em stderr e no
 # resultado.
@@ -122,13 +132,17 @@ if [ -n "$catalog" ]; then
   usage_error 'RELEASE_STACK_CATALOG precisa ficar vazio em mode=check'
 fi
 
+stacks=${RELEASE_STACKS:-}
+if [ -n "$stacks" ]; then
+  usage_error 'RELEASE_STACKS precisa ficar vazio: o manifesto de stacks vem do bundle tar'
+fi
+
 if [ -n "${RENDER_JSON:-}" ] || [ -n "${DESTINATION_JSON:-}" ]; then
   usage_error 'render e inventário são produzidos pelo instalador; JSON externo é recusado'
 fi
 
 lock=${RELEASE_LOCK:-}
 manifest=${RELEASE_MANIFEST:-}
-stacks=${RELEASE_STACKS:-}
 version=${RELEASE_VERSION:-}
 digest=${RELEASE_DIGEST:-}
 bundle=${RELEASE_BUNDLE:-}
@@ -137,10 +151,10 @@ compose_bin=${RELEASE_STACK_COMPOSE:-docker}
 preflight=${RELEASE_STACK_PREFLIGHT:-"$repo_root/dist/cli/stack-preflight.js"}
 collector=${RELEASE_STACK_COLLECTOR:-"$script_dir/stack-target-ports.sh"}
 helper="$script_dir/stack-install-check.mjs"
+bundle_helper="$script_dir/stack-target-bundle.py"
 
 [ -n "$lock" ] || usage_error 'RELEASE_LOCK é obrigatório'
 [ -n "$manifest" ] || usage_error 'RELEASE_MANIFEST é obrigatório'
-[ -n "$stacks" ] || usage_error 'RELEASE_STACKS é obrigatório'
 [ -n "$version" ] || usage_error 'RELEASE_VERSION é obrigatório'
 [ -n "$digest" ] || usage_error 'RELEASE_DIGEST é obrigatório'
 [ -n "$bundle" ] || usage_error 'RELEASE_BUNDLE é obrigatório'
@@ -176,15 +190,25 @@ if [ ! -d "$result_dir" ]; then
   usage_error "diretório do resultado não existe: $result_dir"
 fi
 
-if [ ! -d "$bundle" ]; then
-  input_error "bundle ausente ou não é diretório: $bundle"
+if [ -L "$bundle" ]; then
+  input_error "bundle não pode ser symlink: $bundle"
+fi
+if [ ! -e "$bundle" ]; then
+  input_error "bundle ausente: $bundle"
+fi
+if [ -d "$bundle" ]; then
+  input_error "bundle precisa ser arquivo tar regular, não diretório: $bundle"
+fi
+if [ ! -f "$bundle" ]; then
+  input_error "bundle precisa ser arquivo tar regular: $bundle"
+fi
+if [ ! -r "$bundle" ]; then
+  input_error "bundle ilegível: $bundle"
 fi
 
-for path in "$manifest" "$stacks"; do
-  if [ ! -f "$path" ] || [ ! -r "$path" ]; then
-    input_error "arquivo de entrada ausente ou ilegível: $path"
-  fi
-done
+if [ ! -f "$manifest" ] || [ ! -r "$manifest" ]; then
+  input_error "manifesto de entrada ausente ou ilegível: $manifest"
+fi
 
 node_bin=$(command -v node 2>/dev/null || true)
 [ -n "$node_bin" ] || dependency_error 'node não encontrado no PATH'
@@ -192,12 +216,16 @@ mktemp_bin=$(command -v mktemp 2>/dev/null || true)
 [ -n "$mktemp_bin" ] || dependency_error 'mktemp não encontrado no PATH'
 flock_bin=$(command -v flock 2>/dev/null || true)
 [ -n "$flock_bin" ] || dependency_error 'flock não encontrado no PATH'
+python_bin=$(command -v python3 2>/dev/null || true)
+[ -n "$python_bin" ] || dependency_error 'python3 não encontrado no PATH'
 
 lock_wrapper="$script_dir/stack-target-lock.sh"
 [ -f "$lock_wrapper" ] && [ -r "$lock_wrapper" ] \
   || dependency_error "wrapper de lock ausente ou ilegível: $lock_wrapper"
 [ -f "$helper" ] && [ -r "$helper" ] \
   || dependency_error "helper de check ausente ou ilegível: $helper"
+[ -f "$bundle_helper" ] && [ -r "$bundle_helper" ] \
+  || dependency_error "helper de bundle ausente ou ilegível: $bundle_helper"
 [ -f "$collector" ] && [ -r "$collector" ] \
   || dependency_error "coletor de portas ausente ou ilegível: $collector"
 [ -f "$preflight" ] && [ -r "$preflight" ] \
@@ -227,7 +255,7 @@ trap 'rm -rf -- "$tmpdir"' EXIT HUP INT TERM
 
 export RELEASE_MODE="$mode"
 export RELEASE_MANIFEST="$manifest"
-export RELEASE_STACKS="$stacks"
+unset RELEASE_STACKS
 export RELEASE_VERSION="$version"
 export RELEASE_DIGEST="$digest"
 export RELEASE_BUNDLE="$bundle"

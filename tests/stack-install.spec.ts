@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
@@ -69,6 +70,7 @@ type FixtureOptions = {
 type Fixture = {
   readonly dir: string;
   readonly bundle: string;
+  readonly digest: string;
   readonly installer: string;
   readonly lock: string;
   readonly result: string;
@@ -124,7 +126,6 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
   mkdirSync(join(bundle, 'stacks', 'alpha'), { recursive: true });
   mkdirSync(bin, { recursive: true });
 
-  writeFileSync(join(bundle, 'release.yaml'), RELEASE_YAML, 'utf8');
   writeFileSync(
     join(bundle, 'release', 'stacks.yaml'),
     [
@@ -138,6 +139,11 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
     'utf8',
   );
   writeFileSync(join(bundle, 'stacks', 'alpha', 'compose.yaml'), 'services:\n  web: {}\n', 'utf8');
+  const archive = join(dir, 'bundle.tar');
+  const packed = spawnSync('tar', ['-cf', archive, '-C', bundle, 'release', 'stacks'], { encoding: 'utf8' });
+  assert.equal(packed.status, 0, packed.stderr);
+  const digest = `sha256:${createHash('sha256').update(readFileSync(archive)).digest('hex')}`;
+  writeFileSync(join(dir, 'release.yaml'), RELEASE_YAML.replaceAll(RELEASE_DIGEST, digest), 'utf8');
 
   const composeOutput = join(dir, 'compose.json');
   const destinationOutput = join(dir, 'destination.json');
@@ -170,7 +176,8 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
 
   return {
     dir,
-    bundle,
+    bundle: archive,
+    digest,
     installer: join(ISOLATED_ROOT, 'scripts', 'stack-install.sh'),
     lock: join(dir, 'host.lock'),
     result: join(dir, 'result.json'),
@@ -193,10 +200,10 @@ function installerEnv(
     TMPDIR: fixture.dir,
     RELEASE_MODE: 'check',
     RELEASE_LOCK: fixture.lock,
-    RELEASE_MANIFEST: join(fixture.bundle, 'release.yaml'),
-    RELEASE_STACKS: join(fixture.bundle, 'release', 'stacks.yaml'),
+    RELEASE_MANIFEST: join(fixture.dir, 'release.yaml'),
+    RELEASE_STACKS: '',
     RELEASE_VERSION,
-    RELEASE_DIGEST,
+    RELEASE_DIGEST: fixture.digest,
     RELEASE_BUNDLE: fixture.bundle,
     RELEASE_RESULT: fixture.result,
     RELEASE_STACK_CATALOG: '',
@@ -315,13 +322,24 @@ test('sem porta de host o coletor não é executado e o check passa', (t) => {
   assert.equal(payload.status, 'ok');
   assert.equal(payload.ok, true);
   assert.equal(payload.mode, 'check');
-  assert.equal(payload.digest, RELEASE_DIGEST);
+  assert.equal(payload.digest, fixture.digest);
   assert.equal(payload.publications, 0);
   assert.equal(payload.catalog, '');
   assert.equal(Object.hasOwn(payload, 'blockers'), false);
 
   assert.equal(existsSync(fixture.collectorLog), false, 'coletor não deve ser chamado');
   assert.equal(readFileSync(fixture.composeLog, 'utf8'), 'compose\n');
+});
+
+test('bundle alterado após a declaração do digest bloqueia antes do render', (t) => {
+  const fixture = makeFixture(t, { compose: { services: { web: {} } }, destination: [] });
+  writeFileSync(fixture.bundle, Buffer.concat([readFileSync(fixture.bundle), Buffer.from('alterado')]));
+  const execution = runInstaller(fixture);
+  assert.equal(execution.status, 1, execution.stderr);
+  assert.match(execution.stderr, /bundle-verification-failed/);
+  assert.equal(existsSync(fixture.composeLog), false);
+  assert.equal(existsSync(fixture.collectorLog), false);
+  assert.equal(readResult(fixture.result).ok, false);
 });
 
 test('lock ocupado retorna 75 sem renderizar nem gravar resultado', async (t) => {
