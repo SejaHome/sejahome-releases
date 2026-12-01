@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sejahome.local/schemas/stack-product-v1.json",
+  "title": "Manifesto de produto para stacks Compose SejaHome",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "stacks"],
+  "properties": {
+    "schema": { "const": 1 },
+    "stacks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "compose"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*$",
+            "description": "Identificador estável do stack, igual ao id do catálogo stackctl."
+          },
+          "compose": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Caminho relativo do arquivo Compose dentro do artefato."
+          },
+          "env": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Caminho relativo opcional do arquivo de ambiente dentro do artefato."
+          },
+          "project": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]*$",
+            "description": "Nome Compose explícito; o padrão é o id."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Participa do lote --enabled do stackctl; o padrão é true."
+          }
+        }
+      }
+    }
+  }
+}
