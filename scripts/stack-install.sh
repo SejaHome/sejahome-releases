@@ -212,7 +212,7 @@ fi
 # Modo interno: o marcador acima só é válido se o lock estiver realmente
 # ocupado. Uma nova descrição de arquivo tenta adquirir o mesmo lock; se
 # conseguir, ninguém o mantém e o check é recusado em vez de seguir sem lock.
-if ! exec {probe_fd}>>"$lock" 2>/dev/null; then
+if ! { exec {probe_fd}>>"$lock"; } 2>/dev/null; then
   lock_error "não foi possível abrir o arquivo de lock: $lock"
 fi
 if "$flock_bin" -n "$probe_fd"; then

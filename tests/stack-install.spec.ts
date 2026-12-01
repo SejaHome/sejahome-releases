@@ -1,0 +1,365 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { after, test, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { parse as parseYaml } from 'yaml';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const TEMP_ROOT = '/tmp/opencode';
+const BASH = '/bin/bash';
+const NODE_DIR = dirname(process.execPath);
+const CHILD_PATH = [NODE_DIR, process.env.PATH ?? '/usr/bin:/bin'].join(':');
+
+type ReleaseFixture = {
+  readonly version: string;
+  readonly artifacts: readonly { readonly digest: string }[];
+};
+
+const RELEASE_YAML = readFileSync(
+  join(REPO_ROOT, 'fixtures', 'release.example.yaml'),
+  'utf8',
+);
+const releaseFixture = parseYaml(RELEASE_YAML) as ReleaseFixture;
+const [releaseArtifact] = releaseFixture.artifacts;
+assert.ok(releaseArtifact, 'fixture release.example.yaml sem artefato');
+const RELEASE_VERSION = releaseFixture.version;
+const RELEASE_DIGEST = releaseArtifact.digest;
+
+type InstallBlocker = {
+  readonly code: string;
+  readonly message: string;
+  readonly hostPort?: number;
+  readonly protocol?: string;
+  readonly requestedBy?: readonly { readonly stack: string; readonly service: string }[];
+  readonly occupants?: readonly { readonly owner: string; readonly state?: string }[];
+};
+
+type InstallResult = {
+  readonly status: string;
+  readonly ok: boolean;
+  readonly mode: string;
+  readonly version: string;
+  readonly digest: string | null;
+  readonly stacks: readonly string[];
+  readonly enabled: readonly string[];
+  readonly publications: number;
+  readonly catalog: string;
+  readonly reason?: string;
+  readonly blockers?: readonly InstallBlocker[];
+};
+
+type FixtureOptions = {
+  readonly compose: unknown;
+  readonly destination: readonly unknown[];
+};
+
+type Fixture = {
+  readonly dir: string;
+  readonly bundle: string;
+  readonly installer: string;
+  readonly lock: string;
+  readonly result: string;
+  readonly composeBin: string;
+  readonly collectorBin: string;
+  readonly composeLog: string;
+  readonly collectorLog: string;
+  readonly composeOutput: string;
+  readonly destinationOutput: string;
+};
+
+/**
+ * Compila `dist` num root temporário isolado e copia os scripts. Assim a suíte
+ * não depende de um `dist` pré-existente nem altera o repositório.
+ */
+function buildIsolatedRoot(): string {
+  const root = mkdtempSync(join(TEMP_ROOT, 'stack-install-root-'));
+  const tsc = join(REPO_ROOT, 'node_modules', '.bin', 'tsc');
+  const build = spawnSync(
+    tsc,
+    ['-p', 'tsconfig.build.json', '--outDir', join(root, 'dist')],
+    { cwd: REPO_ROOT, encoding: 'utf8', env: { ...process.env, PATH: CHILD_PATH } },
+  );
+  if (build.error !== undefined || build.status !== 0) {
+    throw new Error(
+      `build isolado do dist falhou: ${build.error?.message ?? ''}\n${build.stdout ?? ''}\n${build.stderr ?? ''}`,
+    );
+  }
+
+  cpSync(join(REPO_ROOT, 'schemas'), join(root, 'dist', 'schemas'), { recursive: true });
+  cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
+  // Dependências de runtime (`yaml`, `ajv`) resolvidas pelo `node_modules` real.
+  symlinkSync(join(REPO_ROOT, 'node_modules'), join(root, 'node_modules'), 'dir');
+  return root;
+}
+
+const ISOLATED_ROOT = buildIsolatedRoot();
+
+after(() => {
+  rmSync(ISOLATED_ROOT, { recursive: true, force: true });
+});
+
+function writeExecutable(path: string, body: string): void {
+  writeFileSync(path, `#!/usr/bin/env bash\nset -eu\n${body}\n`, 'utf8');
+  chmodSync(path, 0o755);
+}
+
+function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
+  const dir = mkdtempSync(join(TEMP_ROOT, 'stack-install-'));
+  const bundle = join(dir, 'bundle');
+  const bin = join(dir, 'bin');
+  mkdirSync(join(bundle, 'release'), { recursive: true });
+  mkdirSync(join(bundle, 'stacks', 'alpha'), { recursive: true });
+  mkdirSync(bin, { recursive: true });
+
+  writeFileSync(join(bundle, 'release.yaml'), RELEASE_YAML, 'utf8');
+  writeFileSync(
+    join(bundle, 'release', 'stacks.yaml'),
+    [
+      'schema: 1',
+      'stacks:',
+      '  - id: alpha',
+      '    compose: stacks/alpha/compose.yaml',
+      '    project: alpha-dev',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  writeFileSync(join(bundle, 'stacks', 'alpha', 'compose.yaml'), 'services:\n  web: {}\n', 'utf8');
+
+  const composeOutput = join(dir, 'compose.json');
+  const destinationOutput = join(dir, 'destination.json');
+  const composeLog = join(dir, 'compose.log');
+  const collectorLog = join(dir, 'collector.log');
+  writeFileSync(composeOutput, `${JSON.stringify(options.compose)}\n`, 'utf8');
+  writeFileSync(destinationOutput, `${JSON.stringify(options.destination)}\n`, 'utf8');
+
+  const composeBin = join(bin, 'compose');
+  writeExecutable(
+    composeBin,
+    [
+      'printf "compose\\n" >> "$MOCK_COMPOSE_LOG"',
+      'cat "$MOCK_COMPOSE_OUTPUT"',
+    ].join('\n'),
+  );
+
+  const collectorBin = join(bin, 'collector');
+  writeExecutable(
+    collectorBin,
+    [
+      'printf "collector\\n" >> "$MOCK_COLLECTOR_LOG"',
+      'cat "$MOCK_COLLECTOR_OUTPUT"',
+    ].join('\n'),
+  );
+
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  return {
+    dir,
+    bundle,
+    installer: join(ISOLATED_ROOT, 'scripts', 'stack-install.sh'),
+    lock: join(dir, 'host.lock'),
+    result: join(dir, 'result.json'),
+    composeBin,
+    collectorBin,
+    composeLog,
+    collectorLog,
+    composeOutput,
+    destinationOutput,
+  };
+}
+
+function installerEnv(
+  fixture: Fixture,
+  extra: Readonly<Record<string, string>> = {},
+): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    PATH: CHILD_PATH,
+    TMPDIR: fixture.dir,
+    RELEASE_MODE: 'check',
+    RELEASE_LOCK: fixture.lock,
+    RELEASE_MANIFEST: join(fixture.bundle, 'release.yaml'),
+    RELEASE_STACKS: join(fixture.bundle, 'release', 'stacks.yaml'),
+    RELEASE_VERSION,
+    RELEASE_DIGEST,
+    RELEASE_BUNDLE: fixture.bundle,
+    RELEASE_RESULT: fixture.result,
+    RELEASE_STACK_CATALOG: '',
+    RELEASE_STACK_COMPOSE: fixture.composeBin,
+    RELEASE_STACK_COLLECTOR: fixture.collectorBin,
+    RENDER_JSON: '',
+    DESTINATION_JSON: '',
+    _STACK_INSTALL_LOCK_HELD: '',
+    MOCK_COMPOSE_LOG: fixture.composeLog,
+    MOCK_COMPOSE_OUTPUT: fixture.composeOutput,
+    MOCK_COLLECTOR_LOG: fixture.collectorLog,
+    MOCK_COLLECTOR_OUTPUT: fixture.destinationOutput,
+    ...extra,
+  };
+}
+
+function runInstaller(fixture: Fixture): SpawnSyncReturns<string> {
+  return spawnSync(BASH, [fixture.installer], {
+    encoding: 'utf8',
+    env: installerEnv(fixture),
+  });
+}
+
+function readResult(path: string): InstallResult {
+  return JSON.parse(readFileSync(path, 'utf8')) as InstallResult;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForFile(path: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`arquivo não apareceu: ${path}`);
+    await delay(20);
+  }
+}
+
+test('dois conflitos de destino distintos no mesmo resultado e exit 1', (t) => {
+  const fixture = makeFixture(t, {
+    compose: {
+      name: 'alpha',
+      services: {
+        web: { ports: [{ mode: 'ingress', target: 80, published: '8081', protocol: 'tcp' }] },
+        api: { ports: [{ mode: 'ingress', target: 80, published: '8082', protocol: 'tcp' }] },
+      },
+    },
+    destination: [
+      { hostPort: 8081, protocol: 'tcp', owner: 'legado-web', state: 'published', hostIp: '0.0.0.0' },
+      { hostPort: 8082, protocol: 'tcp', owner: 'legado-api', state: 'occupied', hostIp: '::' },
+    ],
+  });
+
+  const execution = runInstaller(fixture);
+
+  assert.equal(execution.status, 1, execution.stderr);
+  assert.equal(execution.stdout, '', 'falha não deve imprimir resumo de sucesso');
+
+  const payload = readResult(fixture.result);
+  assert.equal(payload.status, 'refused');
+  assert.equal(payload.ok, false);
+  assert.equal(payload.mode, 'check');
+  assert.equal(payload.version, RELEASE_VERSION);
+  assert.equal(payload.publications, 2);
+  assert.equal(payload.catalog, '');
+  assert.equal(payload.reason, 'preflight-refused');
+
+  const blockers = payload.blockers ?? [];
+  assert.equal(blockers.length, 2, 'ambos os conflitos devem ir no mesmo resultado');
+  assert.deepEqual(blockers.map((blocker) => blocker.code), [
+    'destination-conflict',
+    'destination-conflict',
+  ]);
+  assert.deepEqual(blockers.map((blocker) => blocker.hostPort), [8081, 8082]);
+  assert.deepEqual(blockers.map((blocker) => blocker.protocol), ['tcp', 'tcp']);
+
+  assert.deepEqual(blockers[0]?.requestedBy, [
+    { stack: 'alpha', service: 'web' },
+  ]);
+  assert.deepEqual(blockers[1]?.requestedBy, [
+    { stack: 'alpha', service: 'api' },
+  ]);
+  assert.deepEqual(blockers[0]?.occupants, [{ owner: 'legado-web', state: 'published' }]);
+  assert.deepEqual(blockers[1]?.occupants, [{ owner: 'legado-api', state: 'occupied' }]);
+
+  assert.equal(
+    execution.stderr.match(/\[destination-conflict\]/g)?.length,
+    2,
+    'todos os conflitos devem ser propagados em stderr',
+  );
+  assert.match(execution.stderr, /8081\/tcp/);
+  assert.match(execution.stderr, /8082\/tcp/);
+
+  assert.equal(readFileSync(fixture.composeLog, 'utf8'), 'compose\n');
+  assert.equal(readFileSync(fixture.collectorLog, 'utf8'), 'collector\n');
+});
+
+test('sem porta de host o coletor não é executado e o check passa', (t) => {
+  const fixture = makeFixture(t, {
+    compose: {
+      name: 'alpha',
+      services: {
+        web: { expose: ['80'] },
+      },
+    },
+    destination: [],
+  });
+
+  const execution = runInstaller(fixture);
+
+  assert.equal(execution.status, 0, execution.stderr);
+  assert.match(execution.stdout, /check ok/);
+
+  const payload = readResult(fixture.result);
+  assert.equal(payload.status, 'ok');
+  assert.equal(payload.ok, true);
+  assert.equal(payload.mode, 'check');
+  assert.equal(payload.digest, RELEASE_DIGEST);
+  assert.equal(payload.publications, 0);
+  assert.equal(payload.catalog, '');
+  assert.equal(Object.hasOwn(payload, 'blockers'), false);
+
+  assert.equal(existsSync(fixture.collectorLog), false, 'coletor não deve ser chamado');
+  assert.equal(readFileSync(fixture.composeLog, 'utf8'), 'compose\n');
+});
+
+test('lock ocupado retorna 75 sem renderizar nem gravar resultado', async (t) => {
+  const fixture = makeFixture(t, {
+    compose: {
+      name: 'alpha',
+      services: {
+        web: { ports: [{ target: 80, published: '8081', protocol: 'tcp' }] },
+      },
+    },
+    destination: [],
+  });
+
+  const ready = join(fixture.dir, 'lock-ready');
+  const holderScript = `: > ${JSON.stringify(ready)}; sleep 30`;
+  const holder = spawn(
+    join(ISOLATED_ROOT, 'scripts', 'stack-target-lock.sh'),
+    [fixture.lock, BASH, '-c', holderScript],
+    { stdio: 'ignore' },
+  );
+  const holderExit = new Promise<number | null>((resolve) => {
+    holder.once('exit', (code) => resolve(code));
+  });
+
+  t.after(async () => {
+    holder.kill('SIGKILL');
+    await holderExit;
+  });
+
+  await waitForFile(ready);
+
+  const execution = runInstaller(fixture);
+
+  assert.equal(execution.status, 75, execution.stderr);
+  assert.equal(execution.stdout, '');
+  assert.match(execution.stderr, /lock ocupado/);
+
+  assert.equal(existsSync(fixture.result), false, 'não deve gravar resultado');
+  assert.equal(existsSync(fixture.composeLog), false, 'não deve renderizar');
+  assert.equal(existsSync(fixture.collectorLog), false, 'não deve coletar portas');
+});

@@ -73,7 +73,7 @@ if [ -z "$flock_bin" ]; then
 fi
 
 # Abre o arquivo de lock antes de adquirir. Falha aqui também é fail closed.
-if ! exec {lock_fd}>>"$lock_path" 2>/dev/null; then
+if ! { exec {lock_fd}>>"$lock_path"; } 2>/dev/null; then
   lock_unavailable "não foi possível abrir o arquivo de lock: $lock_path"
 fi
 
