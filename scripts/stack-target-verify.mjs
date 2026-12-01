@@ -353,6 +353,8 @@ function parsePsItems(raw, id) {
     parsed = undefined;
   }
   if (parsed !== undefined) {
+    // Uma única linha de NDJSON também é um objeto JSON completo.
+    if (isPlainObject(parsed)) return [parsed];
     if (!Array.isArray(parsed)) {
       fail('verify-invalid-output', `${id}: resposta do Compose ps não é uma lista`, { id });
     }

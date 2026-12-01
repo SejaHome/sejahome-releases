@@ -261,6 +261,15 @@ test('aceita NDJSON do Compose ps com prova em mock', async (t) => {
   assert.deepEqual(result.stacks, [{ id: 'alpha', services: ['api', 'worker', 'tools'] }]);
 });
 
+test('aceita uma única linha NDJSON de um projeto com um serviço', async (t) => {
+  const { plan, psFile } = await setup(t);
+  writeFileSync(psFile, JSON.stringify({ Service: 'api', State: 'running', Health: '' }) + '\n');
+  const result = await verifyStackTargets({
+    plan, renders: { alpha: { services: { api: {} } } }, appliedIds: ['alpha'],
+  });
+  assert.deepEqual(result.stacks, [{ id: 'alpha', services: ['api'] }]);
+});
+
 test('bloqueia saúde iniciando, serviço ausente, resposta malformada, alvo não aplicado e estado externo', async (t) => {
   const { plan, renders, psFile } = await setup(t);
 

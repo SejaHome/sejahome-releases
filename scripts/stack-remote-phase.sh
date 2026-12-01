@@ -389,7 +389,11 @@ case "$phase" in
       import { verifyReceiptTargets } from "./scripts/stack-verify-receipt.mjs";
       const [dir, digest, configRoot] = process.argv.slice(1);
       try { await verifyReceiptTargets({dir, digest, ...(configRoot && {configRoot})}); }
-      catch (error) { console.error(error.code ?? "verify-failed"); process.exitCode = 1; }
+      catch (error) {
+        const code = error.code ?? "verify-failed";
+        console.error(/^verify-[a-z-]+$/.test(code) ? `${code}: ${error.message}` : code);
+        process.exitCode = 1;
+      }
     ' -- "$stage" "$6" "${7:-}"
     exit
     ;;
