@@ -36,6 +36,22 @@ on:
         description: Caminho absoluto do lock de host, fora do workspace.
         required: true
         type: string
+      runner-lock-root:
+        description: >-
+          Opt-in. Diretório absoluto já provisionado na raiz compartilhada do
+          runner (6090), fora do checkout isolado do job. O workflow não cria a
+          pasta; vazio desabilita os steps de lock persistentes.
+        required: false
+        type: string
+        default: ''
+      runner-lock-destination:
+        description: >-
+          Opt-in. ID canônico do destino para o lock persistente (minúsculas,
+          dígitos, ponto, hífen e sublinhado, até 128, sem traversal). Só é
+          aceito junto com runner-lock-root.
+        required: false
+        type: string
+        default: ''
       catalog:
         description: Caminho absoluto do catálogo; vazio não escreve. Só em apply.
         required: false
@@ -149,6 +165,8 @@ jobs:
           INPUT_STACKS: ${{ inputs.stacks }}
           BUNDLE_PATH: ${{ inputs.bundle }}
           LOCK_PATH: ${{ inputs.lock }}
+          RUNNER_LOCK_ROOT: ${{ inputs['runner-lock-root'] }}
+          RUNNER_LOCK_DESTINATION: ${{ inputs['runner-lock-destination'] }}
           CATALOG_PATH: ${{ inputs.catalog }}
           PARENT_PATH: ${{ inputs.parent }}
           ASSIGNED_IDS: ${{ inputs.assigned-ids }}
@@ -247,6 +265,33 @@ jobs:
           outside_workspace 'lock' "$LOCK_PATH"
           [ ! -L "$LOCK_PATH" ] || fail 'lock não pode ser symlink'
           parent_exists 'lock' "$LOCK_PATH"
+
+          if [ -n "$RUNNER_LOCK_ROOT" ] || [ -n "$RUNNER_LOCK_DESTINATION" ]; then
+            [ -n "$RUNNER_LOCK_ROOT" ] \
+              || fail 'runner-lock-root é obrigatório quando runner-lock-destination é informado'
+            [ -n "$RUNNER_LOCK_DESTINATION" ] \
+              || fail 'runner-lock-destination é obrigatório quando runner-lock-root é informado'
+            absolute_path 'runner-lock-root' "$RUNNER_LOCK_ROOT"
+            outside_workspace 'runner-lock-root' "$RUNNER_LOCK_ROOT"
+            [ ! -L "$RUNNER_LOCK_ROOT" ] || fail 'runner-lock-root não pode ser symlink'
+            [ -d "$RUNNER_LOCK_ROOT" ] \
+              || fail 'runner-lock-root precisa ser diretório provisionado existente; o workflow não cria a pasta'
+            [ -r "$RUNNER_LOCK_ROOT" ] || fail 'runner-lock-root precisa ser legível'
+            [ -w "$RUNNER_LOCK_ROOT" ] || fail 'runner-lock-root precisa ser gravável'
+            [[ "$RUNNER_LOCK_DESTINATION" =~ ^[a-z0-9][a-z0-9._-]*$ ]] \
+              || fail 'runner-lock-destination inválido: use ID canônico'
+            [ "${#RUNNER_LOCK_DESTINATION}" -le 128 ] \
+              || fail 'runner-lock-destination excede 128 caracteres'
+            case "$RUNNER_LOCK_DESTINATION" in
+              *..*) fail 'runner-lock-destination contém traversal' ;;
+            esac
+            runner_lock_owner="${GITHUB_REPOSITORY:-}/${GITHUB_RUN_ID:-}/${GITHUB_RUN_ATTEMPT:-}"
+            [[ "$runner_lock_owner" =~ ^[A-Za-z0-9._:/@+-]+$ ]] \
+              || fail 'dono do lock do runner inválido'
+            printf 'RELEASE_RUNNER_LOCK_ROOT=%s\n' "$RUNNER_LOCK_ROOT" >> "$GITHUB_ENV"
+            printf 'RELEASE_RUNNER_LOCK_DESTINATION=%s\n' "$RUNNER_LOCK_DESTINATION" >> "$GITHUB_ENV"
+            printf 'RELEASE_RUNNER_LOCK_OWNER=%s\n' "$runner_lock_owner" >> "$GITHUB_ENV"
+          fi
 
           for apply_only in CATALOG_PATH PARENT_PATH ASSIGNED_IDS; do
             if [ -n "${!apply_only}" ]; then
@@ -378,6 +423,47 @@ jobs:
           }
           NODE
 
+      - name: Adquirir lock persistente do runner
+        id: runner-lock
+        if: inputs['runner-lock-root'] != ''
+        timeout-minutes: 2
+        env:
+          PLATFORM_ROOT: ${{ github.workspace }}/.release-platform
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          root=${RELEASE_RUNNER_LOCK_ROOT:?runner-lock-root ausente}
+          destination=${RELEASE_RUNNER_LOCK_DESTINATION:?runner-lock-destination ausente}
+          owner=${RELEASE_RUNNER_LOCK_OWNER:?dono do lock ausente}
+          [ -n "${RUNNER_TEMP_DIR:-}" ] || {
+            printf '%s\n' 'stack-deploy: runner.temp ausente; lock não adquirido' >&2
+            exit 1
+          }
+          case "$RUNNER_TEMP_DIR" in
+            /*) ;;
+            *)
+              printf '%s\n' 'stack-deploy: runner.temp precisa ser absoluto' >&2
+              exit 1
+              ;;
+          esac
+          receipt="$RUNNER_TEMP_DIR/stack-runner-lock.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT.$GITHUB_JOB.receipt"
+          if [ -e "$receipt" ] || [ -L "$receipt" ]; then
+            printf 'stack-deploy: comprovante do lock já existe; estado residual recusado: %s\n' "$receipt" >&2
+            exit 1
+          fi
+          status=0
+          bash "$PLATFORM_ROOT/scripts/stack-runner-lock.sh" \
+            acquire "$root" "$destination" "$owner" "$receipt" || status=$?
+          if [ "$status" -ne 0 ]; then
+            if [ "$status" -eq 75 ]; then
+              printf 'stack-deploy: lock do destino %s ocupado ou indisponível; nenhum efeito será executado e órfão não é removido automaticamente\n' "$destination" >&2
+            fi
+            exit "$status"
+          fi
+          printf 'RELEASE_RUNNER_LOCK_RECEIPT=%s\n' "$receipt" >> "$GITHUB_ENV"
+          printf 'acquired=true\n' >> "$GITHUB_OUTPUT"
+          printf 'stack-deploy: lock do destino %s adquirido\n' "$destination" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Check de stacks pelo instalador comum
         id: install
         timeout-minutes: 25
@@ -395,6 +481,27 @@ jobs:
         run: |
           set -euo pipefail
           bash "$PLATFORM_ROOT/scripts/stack-install.sh"
+
+      # Liberação só pelo dono: roda sempre, mas exige o comprovante do run que
+      # adquiriu. Sem aquisição, nada é tentado e órfão não é removido.
+      - name: Liberar lock persistente do runner
+        if: always() && steps['runner-lock'].outputs.acquired == 'true'
+        timeout-minutes: 2
+        env:
+          PLATFORM_ROOT: ${{ github.workspace }}/.release-platform
+        run: |
+          set -euo pipefail
+          root=${RELEASE_RUNNER_LOCK_ROOT:?runner-lock-root ausente}
+          destination=${RELEASE_RUNNER_LOCK_DESTINATION:?runner-lock-destination ausente}
+          owner=${RELEASE_RUNNER_LOCK_OWNER:?dono do lock ausente}
+          receipt=${RELEASE_RUNNER_LOCK_RECEIPT:?comprovante do lock ausente}
+          status=0
+          bash "$PLATFORM_ROOT/scripts/stack-runner-lock.sh" \
+            release "$root" "$destination" "$owner" "$receipt" || status=$?
+          if [ "$status" -ne 0 ]; then
+            printf 'stack-deploy: liberação do lock do destino %s falhou (código %s); o lock permanece e exige intervenção do operador\n' "$destination" "$status" >&2
+            exit "$status"
+          fi
 
       - name: Resumo e saídas sem segredos
         id: report

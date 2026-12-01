@@ -153,10 +153,37 @@ documental: não altera workflow, código, ref, tag, catálogo ou host.
   há prova em destino real nem execução de `apply` pelo workflow.
 - Entradas atuais: `environment`, `manifest`, `stacks`, `version`,
   `expected-digest`, `bundle`, `mode`, `lock`, `catalog`, `config-root`,
-  `parent`, `assigned-ids`, `runs-on`, `target-ref` e `platform-ref`.
+  `parent`, `assigned-ids`, `runs-on`, `target-ref`, `platform-ref`,
+  `runner-lock-root` e `runner-lock-destination` (as duas últimas opt-in,
+  vazias por padrão).
 - `release-deploy.yml`, `release-validate.yml`, `self-test.yml`, a tag `v1`, o
   padrão `platform-ref: v1` e o fluxo servido por `v1`, incluindo AYHA,
   permanecem intocados.
+
+### Lock persistente nesta revisão
+
+O par de steps `Adquirir lock persistente do runner` e `Liberar lock
+persistente do runner` usa `scripts/stack-runner-lock.sh` do `platform-ref`. É
+opt-in e só roda quando o chamador informa, juntos:
+
+- `runner-lock-root`: diretório absoluto **já provisionado** na raiz
+  compartilhada do runner 6090, fora do checkout isolado do job. O workflow não
+  cria a pasta e não contém caminho interno; vazio desabilita os dois steps.
+- `runner-lock-destination`: ID canônico do destino, com a mesma validação do
+  script (minúsculas, dígitos, ponto, hífen e sublinhado, começando por letra ou
+  dígito, até 128 caracteres, sem `..`).
+
+Com os dois vazios, `check`/`test` seguem como antes, sem lock novo e sem
+infraestrutura. A aquisição ocorre depois da validação e antes da execução do
+instalador; a liberação usa `if: always()`, mas só o run que adquiriu (dono
+`repositório/run_id/tentativa`) e o comprovante exclusivo liberam. Lock
+existente significa ocupado: a execução falha antes de qualquer efeito e o
+órfão não é removido automaticamente.
+
+Limite desta etapa: o workflow não prova que o job roda no 6090 nem que a pasta
+pertence à raiz compartilhada; ele só verifica que a pasta existe, não é
+symlink, é gravável e está fora do checkout do job. O ID canônico é declarado
+pelo chamador, não derivado de inventário. `apply` continua bloqueado.
 
 ### Plano aprovado
 
@@ -210,7 +237,8 @@ declarado.
 
 ### Entradas e pré-checagem
 
-As entradas abaixo são as do plano; nenhuma é acrescentada aos workflows atuais:
+As entradas abaixo são as do plano; além delas, esta revisão acrescenta apenas o
+par opt-in de lock descrito acima:
 
 | Nome | Obrigatório | Padrão | Papel |
 | --- | --- | --- | --- |
@@ -233,8 +261,9 @@ As entradas abaixo são as do plano; nenhuma é acrescentada aos workflows atuai
 e `parent` são caminhos absolutos do destino, não do runner: o step de
 preparação os valida no destino antes de extrair ou escrever. `catalog` só é
 aceito em `apply`; em `check` precisa vir vazio. `platform-ref` não tem padrão
-`v1`. O `lock` deixa de ser entrada: o step de lock deriva o ID canônico do
-destino e adquire o lock no 6090.
+`v1`. No plano, o `lock` deixa de ser entrada: o step de lock deriva o ID
+canônico do destino e adquire o lock no 6090; nesta revisão a entrada `lock`
+legada permanece intacta e o lock persistente é opt-in.
 
 Saídas, preenchidas somente com resultado válido e `ok: true`: `status` (`ok`),
 `version`, `digest`, `mode`, `stacks`, `enabled`, `publications` (quantidade de
