@@ -289,3 +289,28 @@ test('helper recusa steps e argumentos fora do contrato', () => {
   assert.equal(existsSync(fixture.callLog), false);
   rmSync(fixture.stage, { recursive: true, force: true });
 });
+
+test('apply remoto usa entradas fixas e o staging da própria execução como recibo', () => {
+  const fixture = makeFixture();
+  try {
+    const prepared = run(fixture, 'prepare');
+    assert.equal(prepared.status, 0, prepared.stderr);
+    const runtime = prepared.stdout.trim();
+    mkdirSync(join(runtime, 'scripts'), { recursive: true });
+    writeFileSync(join(runtime, 'scripts', 'stack-install.sh'), [
+      'test "$RELEASE_MODE" = apply && test "$RELEASE_STACK_ASSIGNED_IDS" = \'["alpha"]\' || exit 99',
+      'test "$RELEASE_BUNDLE" = "$RELEASE_STACK_RECEIPT_DIR/bundle" || exit 98',
+      'test "$RELEASE_RESULT" = "$RELEASE_STACK_RECEIPT_DIR/apply-result.json" || exit 97',
+      'printf \'%s\\n\' \'{"ok":true,"receipt":"applied"}\' > "$RELEASE_RESULT"',
+    ].join('\n'));
+    const applied = run(fixture, 'apply', {
+      RELEASE_REMOTE_RUNTIME: runtime, RELEASE_VERSION: '2026.11.04~rc1',
+      RELEASE_DIGEST: `sha256:${'a'.repeat(64)}`, RELEASE_STACK_PARENT: join(fixture.root, 'installed'),
+      RELEASE_STACK_CATALOG: join(fixture.root, 'stacks.yaml'), RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    });
+    assert.equal(applied.status, 0, applied.stderr);
+    assert.deepEqual(JSON.parse(applied.stdout), { ok: true, receipt: 'applied' });
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});

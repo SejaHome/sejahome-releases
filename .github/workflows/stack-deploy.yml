@@ -28,7 +28,7 @@ on:
         required: true
         type: string
       mode:
-        description: 'check ou apply. apply permanece bloqueado até o runner ser provado como destino.'
+        description: 'check ou apply. Apply remoto restrito ao ambiente test durante homologação.'
         required: false
         type: string
         default: check
@@ -265,9 +265,10 @@ jobs:
           case "$RELEASE_MODE" in
             check) ;;
             apply)
-              fail 'mode=apply ainda não está habilitado: o runner oficial (LXC 6090) não é o host de destino e a interface atual não prova que o job roda nele; use mode=check e habilite apply somente depois dessa prova'
+              [ "$RELEASE_ENV" = test ] && [ -n "$REMOTE_CHECK_HOST" ] \
+                || fail 'apply durante homologação exige environment=test e destino SSH'
               ;;
-            *) fail "mode inválido: use check" ;;
+            *) fail "mode inválido: use check ou apply" ;;
           esac
 
           [[ -n "$RELEASE_VERSION" ]] || fail 'version ausente'
@@ -335,8 +336,10 @@ jobs:
           fi
 
           for apply_only in CATALOG_PATH PARENT_PATH ASSIGNED_IDS; do
-            if [ -n "${!apply_only}" ]; then
-              fail "${apply_only,,} só é aceito em mode=apply; apply está bloqueado"
+            if [ "$RELEASE_MODE" = apply ]; then
+              [ -n "${!apply_only}" ] || fail "${apply_only,,} é obrigatório em apply"
+            elif [ -n "${!apply_only}" ]; then
+              fail "${apply_only,,} só é aceito em mode=apply"
             fi
           done
 
@@ -699,6 +702,41 @@ jobs:
           if (!decision.ok) process.exitCode = 1;
           NODE
 
+      - name: Aplicar stacks no destino
+        id: apply-stacks
+        if: inputs.mode == 'apply' && steps.compare-ports.outcome == 'success'
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_DIGEST: ${{ inputs.expected-digest }}
+          RELEASE_STACK_CONFIG_ROOT: ${{ inputs.config-root }}
+          RELEASE_STACK_PARENT: ${{ inputs.parent }}
+          RELEASE_STACK_CATALOG: ${{ inputs.catalog }}
+          RELEASE_STACK_ASSIGNED_IDS: ${{ inputs.assigned-ids }}
+        run: |
+          set -euo pipefail
+          umask 077
+          bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" apply > "$RELEASE_RESULT"
+
+      - name: Verificar serviços no destino
+        id: verify-stacks
+        if: steps.apply-stacks.outcome == 'success'
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_DIGEST: ${{ inputs.expected-digest }}
+          RELEASE_STACK_CONFIG_ROOT: ${{ inputs.config-root }}
+        run: bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" verify
+
+      - name: Atualizar catálogo no destino
+        id: update-catalog
+        if: steps.verify-stacks.outcome == 'success'
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_DIGEST: ${{ inputs.expected-digest }}
+          RELEASE_STACK_CONFIG_ROOT: ${{ inputs.config-root }}
+          RELEASE_STACK_CATALOG: ${{ inputs.catalog }}
+          RELEASE_STACK_ASSIGNED_IDS: ${{ inputs.assigned-ids }}
+        run: bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" catalog
+
       - name: Check de stacks pelo instalador comum
         id: install
         if: steps.target-identity.outcome == 'skipped'
@@ -754,6 +792,10 @@ jobs:
         if: always()
         env:
           INSTALL_OUTCOME: ${{ steps.compare-ports.outcome != 'skipped' && steps.compare-ports.outcome || steps.remote-check.outcome != 'skipped' && steps.remote-check.outcome || steps.install.outcome }}
+          APPLY_OUTCOME: ${{ steps.apply-stacks.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify-stacks.outcome }}
+          CATALOG_OUTCOME: ${{ steps.update-catalog.outcome }}
+          CATALOG_PATH: ${{ inputs.catalog }}
           RELEASE_ENV: ${{ inputs.environment }}
           RELEASE_VERSION: ${{ inputs.version }}
           EXPECTED_DIGEST: ${{ inputs.expected-digest }}
@@ -835,11 +877,16 @@ jobs:
           push(`- stacks: ${stacks.length > 0 ? stacks.map((id) => `\`${clean(id, 80)}\``).join(', ') : 'nenhum'}`);
           push(`- habilitados: ${enabled.length > 0 ? enabled.map((id) => `\`${clean(id, 80)}\``).join(', ') : 'nenhum'}`);
           push(`- portas de host conferidas: ${publications === null ? 'desconhecido' : publications}`);
-          if (typeof data.catalog === 'string' && data.catalog !== '') {
+           if (process.env.CATALOG_OUTCOME === 'success') {
+             push(`- catálogo: \`${clean(process.env.CATALOG_PATH, 200)}\``);
+           } else if (typeof data.catalog === 'string' && data.catalog !== '') {
             push(`- catálogo: \`${clean(data.catalog, 200)}\``);
           } else {
             push('- catálogo: não escrito');
-          }
+           }
+           if (data.mode === 'apply') {
+             push(`- aplicação: ${clean(process.env.APPLY_OUTCOME, 20)}; verificação: ${clean(process.env.VERIFY_OUTCOME, 20)}; catálogo: ${clean(process.env.CATALOG_OUTCOME, 20)}`);
+           }
           if (typeof data.reason === 'string' && data.reason !== '') {
             push('');
             push(`- motivo: \`${clean(data.reason, 80)}\``);

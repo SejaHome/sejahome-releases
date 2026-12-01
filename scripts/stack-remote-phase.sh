@@ -120,8 +120,8 @@ check_stage_dir() {
 
 step=${1:-}
 case "$step" in
-  prepare|check|cleanup) ;;
-  *) usage_error 'step remoto precisa ser prepare, check ou cleanup' ;;
+  prepare|check|apply|verify|catalog|cleanup) ;;
+  *) usage_error 'step remoto inválido' ;;
 esac
 [ "$#" -eq 1 ] || usage_error "este helper aceita somente o step"
 
@@ -381,10 +381,40 @@ case "$runtime" in "$stage"/runtime.*) ;; *) exit 65 ;; esac
 [ "${runtime%/*}" = "$stage" ] && [ ! -L "$runtime" ] && [ -d "$runtime" ] || exit 65
 case "${runtime##*/}" in runtime.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) ;; *) exit 65 ;; esac
 [ "$(stat -c '%u:%a' "$runtime")" = "$(id -u):700" ] || exit 65
-result="$stage/check-result.json"
+phase=${8:-check}
+case "$phase" in
+  verify)
+    cd -- "$runtime"
+    node --input-type=module -e '
+      import { verifyReceiptTargets } from "./scripts/stack-verify-receipt.mjs";
+      const [dir, digest, configRoot] = process.argv.slice(1);
+      try { await verifyReceiptTargets({dir, digest, ...(configRoot && {configRoot})}); }
+      catch (error) { console.error(error.code ?? "verify-failed"); process.exitCode = 1; }
+    ' -- "$stage" "$6" "${7:-}"
+    exit
+    ;;
+  catalog)
+    set -- "$stage" "$6" "${10}" "${11}" "${7:-}"
+    dir=$1 digest=$2 catalog=$3 assigned=$4 config_root=$5
+    set -- --dir "$dir" --digest "$digest" --catalog "$catalog" --assigned-ids "$assigned"
+    if [ -n "$config_root" ]; then set -- "$@" --config-root "$config_root"; fi
+    node "$runtime/scripts/stack-catalog-receipt.mjs" "$@"
+    exit
+    ;;
+  check|apply) ;;
+  *) exit 65 ;;
+esac
+result="$stage/$phase-result.json"
 [ ! -e "$result" ] && [ ! -L "$result" ] || exit 65
 status=0
-RELEASE_MODE=check RELEASE_STACK_COLLECT=1 RELEASE_MANIFEST="$stage/release.yaml" RELEASE_BUNDLE="$stage/bundle" \
+if [ "$phase" = apply ]; then
+  export RELEASE_STACK_RECEIPT_DIR="$stage" RELEASE_STACK_PARENT="$9" \
+    RELEASE_STACK_CATALOG="${10}" RELEASE_STACK_ASSIGNED_IDS="${11}"
+  unset RELEASE_STACK_COLLECT
+else
+  export RELEASE_STACK_COLLECT=1
+fi
+RELEASE_MODE="$phase" RELEASE_MANIFEST="$stage/release.yaml" RELEASE_BUNDLE="$stage/bundle" \
   RELEASE_VERSION="$5" RELEASE_DIGEST="$6" RELEASE_LOCK="$stage/check.lock" RELEASE_RESULT="$result" \
   RELEASE_STACK_CONFIG_ROOT="${7:-}" bash "$runtime/scripts/stack-install.sh" >&2 || status=$?
 [ -f "$result" ] && [ ! -L "$result" ] || exit 65
@@ -408,10 +438,17 @@ quote_single() {
 
 if [ "$step" = prepare ]; then
   remote_command="sh -c $(quote_single "$remote_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$payload_arg") $(quote_single "$STAGE_EXEC_TOKEN")"
-elif [ "$step" = check ]; then
+elif [[ "$step" =~ ^(check|apply|verify|catalog)$ ]]; then
   [[ ${RELEASE_VERSION:-} =~ ^[0-9.~a-zA-Z+-]+$ && ${RELEASE_DIGEST:-} =~ ^sha256:[0-9a-f]{64}$ ]] || usage_error 'versão ou digest do check inválido'
   [ -n "${RELEASE_REMOTE_RUNTIME:-}" ] || usage_error 'runtime remoto obrigatório'
-  remote_command="sh -c $(quote_single "$check_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$STAGE_EXEC_TOKEN") $(quote_single "$RELEASE_REMOTE_RUNTIME") $(quote_single "$RELEASE_VERSION") $(quote_single "$RELEASE_DIGEST") $(quote_single "${RELEASE_STACK_CONFIG_ROOT:-}")"
+  if [[ "$step" =~ ^(apply|catalog)$ ]]; then
+    [[ ${RELEASE_STACK_CATALOG:-} == /* ]] && [ -n "${RELEASE_STACK_ASSIGNED_IDS:-}" ] \
+      || usage_error 'fase exige catálogo absoluto e IDs atribuídos'
+  fi
+  if [ "$step" = apply ]; then
+    [[ ${RELEASE_STACK_PARENT:-} == /* ]] || usage_error 'apply exige pai persistente absoluto'
+  fi
+  remote_command="sh -c $(quote_single "$check_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$STAGE_EXEC_TOKEN") $(quote_single "$RELEASE_REMOTE_RUNTIME") $(quote_single "$RELEASE_VERSION") $(quote_single "$RELEASE_DIGEST") $(quote_single "${RELEASE_STACK_CONFIG_ROOT:-}") $(quote_single "$step") $(quote_single "${RELEASE_STACK_PARENT:-}") $(quote_single "${RELEASE_STACK_CATALOG:-}") $(quote_single "${RELEASE_STACK_ASSIGNED_IDS:-}")"
 else
   remote_command="sh -c $(quote_single "$cleanup_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$payload_arg")"
 fi
@@ -436,7 +473,7 @@ ssh_options=(
   -p "$TARGET_SSH_PORT"
 )
 
-if [ "$step" = check ]; then
+if [[ "$step" =~ ^(check|apply|verify|catalog)$ ]]; then
   exec ssh "${ssh_options[@]}" -- "$TARGET_SSH_USER@$TARGET_SSH_HOST" "$remote_command" </dev/null
 fi
 
