@@ -13,6 +13,11 @@
 #                                 não symlink.
 #   RELEASE_MANIFEST              release.yaml absoluto, regular, legível,
 #                                 não symlink.
+#   RELEASE_STAGE_RUNTIME         opcional; tar de runtime já produzido pela
+#                                 plataforma, absoluto, regular, legível, não
+#                                 symlink. Quando presente, entra no payload
+#                                 como `runtime.tar` e só o sha256 é conferido
+#                                 no destino; nada é extraído nesta etapa.
 #   TARGET_SSH_HOST               IP/nome do destino.
 #   TARGET_SSH_PORT               1..65535.
 #   TARGET_SSH_USER               usuário do destino.
@@ -24,16 +29,20 @@
 #                                 usam a mesma regra.
 #
 # Protocolo:
-#   - o helper monta um tar local com nomes fixos `bundle` e `release.yaml` e
-#     nada mais é incluído; o tar é validado por listagem antes de sair;
+#   - o helper monta um tar local com nomes fixos `bundle`, `release.yaml` e,
+#     quando RELEASE_STAGE_RUNTIME é informado, `runtime.tar`; nada mais é
+#     incluído e o tar é validado por listagem antes de sair;
 #   - o payload é o stdin da única chamada SSH. O comando remoto é literal e
-#     fixo; o único valor interpolado é o hostname esperado, já validado. Não
-#     há argv, comando livre, `eval`, `source` nem configuração SSH local
+#     fixo; os únicos valores interpolados são o hostname esperado e, no modo
+#     com runtime, o sha256 local do runtime, ambos já validados. Não há argv,
+#     comando livre, `eval`, `source` nem configuração SSH local
 #     (`-F /dev/null`);
 #   - a recepção cria `stack-stage.XXXXXXXX` sob a base, com modo 0700, extrai
-#     sem dono/permissão do arquivo e exige exatamente dois arquivos
-#     regulares, não symlink e não vazios. Qualquer desvio
-#     remove o diretório e falha; nada do conteúdo é executado;
+#     sem dono/permissão do arquivo e exige exatamente dois arquivos regulares
+#     (ou três no modo com runtime), não symlink e não vazios. No modo com
+#     runtime, o sha256 de `runtime.tar` no destino precisa coincidir com o do
+#     arquivo de origem antes do sucesso; o runtime não é extraído. Qualquer
+#     desvio remove o diretório e falha; nada do conteúdo é executado;
 #   - em sucesso, stdout traz somente o caminho absoluto do diretório remoto,
 #     uma linha, validado localmente. Diagnóstico vai para stderr.
 #
@@ -100,6 +109,13 @@ for dependency in ssh tar mktemp cp; do
     || fail 69 "dependência ausente: $dependency"
 done
 
+runtime_mode=0
+if [ -n "${RELEASE_STAGE_RUNTIME:-}" ]; then
+  runtime_mode=1
+  command -v sha256sum >/dev/null 2>&1 \
+    || fail 69 'dependência ausente: sha256sum'
+fi
+
 require_value RELEASE_BUNDLE
 require_value RELEASE_MANIFEST
 require_value TARGET_SSH_HOST
@@ -123,6 +139,9 @@ require_value TARGET_SSH_EXPECTED_HOSTNAME
 
 check_input_file RELEASE_BUNDLE "$RELEASE_BUNDLE"
 check_input_file RELEASE_MANIFEST "$RELEASE_MANIFEST"
+if [ "$runtime_mode" = 1 ]; then
+  check_input_file RELEASE_STAGE_RUNTIME "$RELEASE_STAGE_RUNTIME"
+fi
 check_input_file TARGET_SSH_KNOWN_HOSTS "$TARGET_SSH_KNOWN_HOSTS"
 check_input_file TARGET_SSH_IDENTITY "$TARGET_SSH_IDENTITY"
 
@@ -150,14 +169,29 @@ cp -- "$RELEASE_MANIFEST" "$local_stage/release.yaml" \
   || fail 66 'não foi possível copiar o manifesto para o payload'
 chmod 600 "$local_stage/bundle" "$local_stage/release.yaml" 2>/dev/null || true
 
+runtime_sha=
+payload_members=('bundle' 'release.yaml')
+if [ "$runtime_mode" = 1 ]; then
+  cp -- "$RELEASE_STAGE_RUNTIME" "$local_stage/runtime.tar" \
+    || fail 66 'não foi possível copiar o runtime para o payload'
+  chmod 600 "$local_stage/runtime.tar" 2>/dev/null || true
+  runtime_sha_output=$(sha256sum -- "$local_stage/runtime.tar") \
+    || fail 70 'falha ao calcular o sha256 do runtime'
+  runtime_sha=${runtime_sha_output%% *}
+  [[ "$runtime_sha" =~ ^[0-9a-f]{64}$ ]] \
+    || fail 70 'sha256 do runtime inválido'
+  payload_members+=('runtime.tar')
+fi
+
 payload="$local_stage/payload.tar"
-if ! LC_ALL=C tar -C "$local_stage" -cf "$payload" bundle release.yaml; then
+if ! LC_ALL=C tar -C "$local_stage" -cf "$payload" "${payload_members[@]}"; then
   fail 70 'falha ao montar o tar do payload'
 fi
 if ! members=$(LC_ALL=C tar -tf "$payload"); then
   fail 70 'falha ao listar o tar do payload'
 fi
-[ "$members" = "$(printf 'bundle\nrelease.yaml')" ] \
+expected_members=$(printf '%s\n' "${payload_members[@]}")
+[ "$members" = "$expected_members" ] \
   || fail 70 'tar do payload fora do protocolo de nomes fixos'
 
 # Script remoto literal: recebido por `sh -c`, sem interpolação local.
@@ -165,6 +199,7 @@ remote_script=$(cat <<'REMOTE'
 set -eu
 umask 077
 expected=$1
+expected_runtime_sha=${2:-}
 actual=$(hostname) || {
   echo 'stack-stage-remote: hostname indisponível no destino' >&2
   exit 65
@@ -202,16 +237,38 @@ count=$(find "$dir" -mindepth 1 -maxdepth 1 | wc -l) || {
   echo 'stack-stage-remote: falha ao inspecionar o staging' >&2
   exit 65
 }
-if [ "$count" -ne 2 ]; then
+names='bundle release.yaml'
+if [ -n "$expected_runtime_sha" ]; then
+  expected_count=3
+  names="$names runtime.tar"
+else
+  expected_count=2
+fi
+if [ "$count" -ne "$expected_count" ]; then
   echo 'stack-stage-remote: staging com entradas inesperadas' >&2
   exit 65
 fi
-for name in bundle release.yaml; do
+for name in $names; do
   if [ ! -f "$dir/$name" ] || [ -L "$dir/$name" ] || [ ! -s "$dir/$name" ]; then
     echo "stack-stage-remote: entrada inválida no staging: $name" >&2
     exit 65
   fi
 done
+if [ -n "$expected_runtime_sha" ]; then
+  if ! command -v sha256sum >/dev/null 2>&1; then
+    echo 'stack-stage-remote: sha256sum indisponível no destino' >&2
+    exit 65
+  fi
+  actual_runtime_sha_output=$(sha256sum -- "$dir/runtime.tar") || {
+    echo 'stack-stage-remote: falha ao calcular o sha256 do runtime' >&2
+    exit 65
+  }
+  actual_runtime_sha=${actual_runtime_sha_output%% *}
+  if [ "$actual_runtime_sha" != "$expected_runtime_sha" ]; then
+    echo 'stack-stage-remote: sha256 do runtime diverge do payload' >&2
+    exit 65
+  fi
+fi
 mode=$(stat -c '%a' "$dir") || {
   echo 'stack-stage-remote: falha ao conferir permissões do staging' >&2
   exit 65
@@ -231,7 +288,7 @@ quote_single() {
   printf "'%s'" "$value"
 }
 
-remote_command="sh -c $(quote_single "$remote_script") stack-stage-remote $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME")"
+remote_command="sh -c $(quote_single "$remote_script") stack-stage-remote $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$runtime_sha")"
 
 ssh_options=(
   -F /dev/null

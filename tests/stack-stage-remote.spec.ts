@@ -47,6 +47,9 @@ if [ "\${MOCK_CORRUPT:-}" = '1' ]; then
   printf 'payload-corrompido' | sh -c "$cmd"
   exit $?
 fi
+if [ "\${MOCK_WRONG_RUNTIME_DIGEST:-}" = 1 ]; then
+  cmd=$(printf '%s' "$cmd" | sed -E "s/[0-9a-f]{64}'$/$(printf '%064d' 0)'/")
+fi
 exec sh -c "$cmd"
 `;
 
@@ -182,6 +185,28 @@ test('staging feliz usa uma chamada SSH, nomes fixos e devolve só o caminho', (
     }
     assert.equal(readFileSync(fixture.targetLog, 'utf8').trim(), 'deploy@10.0.0.5');
     rmSync(remoteDir, { recursive: true, force: true });
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('envio opcional inclui apenas o runtime com nome fixo', () => {
+  const fixture = makeFixture();
+  try {
+    const runtime = join(fixture.root, 'plataforma.tar');
+    writeFileSync(runtime, 'runtime de teste\n');
+    const result = runHelper(fixture, { RELEASE_STAGE_RUNTIME: runtime });
+    assert.equal(result.status, 0, result.stderr);
+    const remote = result.stdout.trim();
+    assert.deepEqual(readdirSync(remote).sort(), ['bundle', 'release.yaml', 'runtime.tar']);
+    assert.deepEqual(readFileSync(join(remote, 'runtime.tar')), readFileSync(runtime));
+    const refused = runHelper(fixture, {
+      RELEASE_STAGE_RUNTIME: runtime, MOCK_WRONG_RUNTIME_DIGEST: '1',
+    });
+    assert.equal(refused.status, 65, refused.stderr);
+    assert.equal(refused.stdout, '');
+    assert.match(refused.stderr, /sha256.*diverge/i);
+    assert.equal(readdirSync(fixture.root).filter((name) => name.startsWith('stack-stage.')).length, 1);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
