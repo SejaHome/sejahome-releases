@@ -384,7 +384,7 @@ case "${runtime##*/}" in runtime.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-
 result="$stage/check-result.json"
 [ ! -e "$result" ] && [ ! -L "$result" ] || exit 65
 status=0
-RELEASE_MODE=check RELEASE_MANIFEST="$stage/release.yaml" RELEASE_BUNDLE="$stage/bundle" \
+RELEASE_MODE=check RELEASE_STACK_COLLECT=1 RELEASE_MANIFEST="$stage/release.yaml" RELEASE_BUNDLE="$stage/bundle" \
   RELEASE_VERSION="$5" RELEASE_DIGEST="$6" RELEASE_LOCK="$stage/check.lock" RELEASE_RESULT="$result" \
   RELEASE_STACK_CONFIG_ROOT="${7:-}" bash "$runtime/scripts/stack-install.sh" >&2 || status=$?
 [ -f "$result" ] && [ ! -L "$result" ] || exit 65

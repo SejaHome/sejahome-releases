@@ -316,6 +316,21 @@ test('dois conflitos de destino distintos no mesmo resultado e exit 1', (t) => {
   assert.equal(readFileSync(fixture.collectorLog, 'utf8'), 'collector\n');
 });
 
+test('coleta remota devolve apenas listas e deixa a decisão de conflito para o runner', (t) => {
+  const fixture = makeFixture(t, {
+    compose: { services: { web: { ports: [{ target: 80, published: 8080, protocol: 'tcp' }] } } },
+    destination: [{ hostPort: 8080, protocol: 'tcp', owner: 'vizinho' }],
+  });
+  const execution = spawnSync(BASH, [fixture.installer], {
+    env: installerEnv(fixture, { RELEASE_STACK_COLLECT: '1' }), encoding: 'utf8',
+  });
+  assert.equal(execution.status, 0, execution.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(fixture.result, 'utf8')), {
+    requests: [{ stack: 'alpha', service: 'web', hostPort: 8080, protocol: 'tcp' }],
+    occupations: [{ hostPort: 8080, protocol: 'tcp', owner: 'vizinho' }],
+  });
+});
+
 test('sem porta de host o coletor não é executado e o check passa', (t) => {
   const fixture = makeFixture(t, {
     compose: {

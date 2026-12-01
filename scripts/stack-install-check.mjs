@@ -598,6 +598,14 @@ async function main(env) {
     }
 
     const final = api.preflightStacks({ ...base, destination });
+    if (config.mode === 'check' && process.env.RELEASE_STACK_COLLECT === '1' &&
+        final.blockers.every(({ code }) => code === 'duplicate-publication' || code === 'destination-conflict')) {
+      const requests = final.publications.map(({ stack, service, hostPort, protocol }) =>
+        ({ stack, service, hostPort, protocol }));
+      const occupations = destination.map(({ hostPort, protocol, owner, state, hostIp }) =>
+        ({ hostPort, protocol, owner, state, hostIp }));
+      return writeResult(config.resultPath, { requests, occupations }) ? 0 : 70;
+    }
     if (!final.ok) {
       const payload = {
         status: 'refused',

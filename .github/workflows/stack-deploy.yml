@@ -648,7 +648,7 @@ jobs:
           path=$(bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" prepare)
           printf 'RELEASE_REMOTE_RUNTIME=%s\n' "$path" >> "$GITHUB_ENV"
 
-      - name: Checar portas no destino remoto
+      - name: Coletar portas no destino remoto
         id: remote-check
         if: steps.target-identity.outcome == 'success'
         env:
@@ -657,7 +657,47 @@ jobs:
           RELEASE_STACK_CONFIG_ROOT: ${{ inputs.config-root }}
         run: |
           set -euo pipefail
-          bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" check > "$RELEASE_RESULT"
+          umask 077
+          bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" check > "$RELEASE_RESULT.collection"
+
+      - name: Comparar portas e listar conflitos
+        id: compare-ports
+        if: steps.remote-check.outcome == 'success'
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_DIGEST: ${{ inputs.expected-digest }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f -- "$RELEASE_RESULT.collection"' EXIT
+          node --input-type=module - <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { pathToFileURL } from 'node:url';
+          const result = process.env.RELEASE_RESULT;
+          const { compareStackPorts } = await import(pathToFileURL(
+            `${process.env.GITHUB_WORKSPACE}/.release-platform/dist/cli/stack-compare-ports.js`
+          ).href);
+          let decision;
+          try {
+            const input = JSON.parse(readFileSync(`${result}.collection`, 'utf8'));
+            if (Object.keys(input).sort().join(',') !== 'occupations,requests') throw new Error();
+            decision = compareStackPorts(input);
+          } catch {
+            console.error('Coleta de portas ausente ou inválida; aplicação não autorizada.');
+            process.exit(1);
+          }
+          const stackIds = [...new Set(decision.requests.map(({ stack }) => stack))];
+          const payload = {
+            status: decision.ok ? 'ok' : 'refused', ok: decision.ok, mode: 'check',
+            version: process.env.RELEASE_VERSION, digest: process.env.RELEASE_DIGEST,
+            stacks: stackIds, enabled: [], publications: decision.requests.length, catalog: '',
+            ...(decision.ok ? {} : {reason: 'preflight-refused', blockers: decision.blockers}),
+          };
+          writeFileSync(result, JSON.stringify(payload), { mode: 0o600 });
+          for (const blocker of decision.blockers) {
+            console.error(`[${blocker.code}] ${blocker.message}`);
+          }
+          if (!decision.ok) process.exitCode = 1;
+          NODE
 
       - name: Check de stacks pelo instalador comum
         id: install
@@ -682,6 +722,7 @@ jobs:
         if: always() && steps.target-identity.outcome == 'success'
         run: |
           set -euo pipefail
+          if [ -n "${RELEASE_RESULT:-}" ]; then rm -f -- "$RELEASE_RESULT.collection"; fi
           if [ -n "${RELEASE_STAGE_RUNTIME:-}" ]; then rm -f -- "$RELEASE_STAGE_RUNTIME"; fi
           if [ -n "${STAGE_REMOTE_DIR:-}" ]; then
             bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" cleanup
@@ -712,7 +753,7 @@ jobs:
         id: report
         if: always()
         env:
-          INSTALL_OUTCOME: ${{ steps.remote-check.outcome != 'skipped' && steps.remote-check.outcome || steps.install.outcome }}
+          INSTALL_OUTCOME: ${{ steps.compare-ports.outcome != 'skipped' && steps.compare-ports.outcome || steps.remote-check.outcome != 'skipped' && steps.remote-check.outcome || steps.install.outcome }}
           RELEASE_ENV: ${{ inputs.environment }}
           RELEASE_VERSION: ${{ inputs.version }}
           EXPECTED_DIGEST: ${{ inputs.expected-digest }}
