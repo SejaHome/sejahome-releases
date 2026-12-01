@@ -11,9 +11,10 @@ validação de `src/stack-product.ts`. Ele é separado do manifesto de release
 | `release.yaml` | Publicação de uma versão do produto. | Versão, estado, aprovação e **um** digest por publicação. |
 | `release/stacks.yaml` | Declaração dos stacks Compose do produto. | IDs, arquivos Compose, ambiente e nomes de projeto. |
 
-O digest continua apenas em `release.yaml`. O manifesto de stacks não declara
-`digest`, `image`, `artifacts` nem conteúdo de ambiente; a conferência de digest
-fica para a integração futura que ligar release e stacks.
+O digest continua apenas em `release.yaml`. No fluxo opt-in, esse digest único
+cobre o arquivo bundle inteiro. O manifesto de stacks não declara `digest`,
+`image`, `artifacts` nem conteúdo de ambiente; a conferência de digest fica para
+a integração futura que ligar release e stacks.
 
 ## Formato
 
@@ -142,8 +143,9 @@ em tarefa própria.
   ordem `preflight.sh -> prepare.sh -> deploy.sh -> verify.sh`. Não precisa de
   `release/stacks.yaml` e não recebe entrada nova.
 - `release-deploy.yml`, `release-validate.yml`, `self-test.yml`, a tag `v1`, o
-  padrão `platform-ref: v1` e os scripts do adaptador não mudam. Nenhuma entrada
-  `stacks`, `mode`, `lock` ou `catalog` é acrescentada a eles.
+  padrão `platform-ref: v1` e os scripts do adaptador não mudam. O fluxo legado
+  servido por `v1`, incluindo AYHA, permanece intocado. Nenhuma entrada `stacks`,
+  `mode`, `lock` ou `catalog` é acrescentada a eles.
 - O fluxo novo é opt-in, exige um ref estável novo (ou SHA), nunca `v1` ou
   `dev`, e o produto fixa workflow e `platform-ref` no mesmo commit. Criar e
   promover esse ref é decisão de publicação separada.
@@ -185,7 +187,7 @@ atuais:
 | `stacks` | sim | - | `release/stacks.yaml` relativo ao checkout. |
 | `version` | sim | - | Versão do release; conferida com o manifesto. |
 | `expected-digest` | sim | - | Digest `sha256:` único e esperado. |
-| `bundle` | sim | - | Diretório absoluto do bundle no runner, fora do workspace. |
+| `bundle` | sim | - | Arquivo bundle único, absoluto no runner, fora do workspace; o sha256 do arquivo é o digest conferido. |
 | `mode` | não | `check` | `check` ou `apply`; não existe modo só de aplicação. |
 | `lock` | sim | - | Caminho absoluto do lock de host, fora do workspace. |
 | `catalog` | não | vazio | Caminho absoluto do catálogo; vazio não escreve. |
@@ -216,10 +218,42 @@ host:
 3. `manifest` e `stacks` presentes no checkout; `$PLATFORM/scripts/stack-install.sh`
    e a CLI de stacks construída e acessível, no mesmo commit do `uses`.
 4. Manifesto válido e versão igual a `version`; um único digest distinto em
-   `artifacts[].digest`, igual a `expected-digest`; todo artefato com `file`.
-5. Bundle existe, é diretório e todos os arquivos declarados conferem com o
-   digest. `artifact verify` sai com `0` e não imprime `sem file para conferir`.
+   `artifacts[].digest`, igual a `expected-digest`.
+5. Bundle existe como arquivo regular e legível; o sha256 do arquivo do bundle
+   confere com `expected-digest` antes de extrair ou ler qualquer entrada. O
+   `artifact verify` por arquivo do fluxo legado não é usado como prova do
+   bundle novo.
 6. Caminho absoluto do resultado, criado pela plataforma fora do workspace.
+
+### Bundle, digest e staging
+
+No fluxo opt-in, um único digest `sha256:` cobre o bundle inteiro. Compose, o
+manifesto de stacks e os demais arquivos versionados viajam dentro do arquivo
+bundle. O `env` declarado no manifesto continua sendo um arquivo versionado do
+bundle; o `.env` real do host e os profiles locais ficam fora do bundle e não
+entram no digest.
+
+- O digest é conferido no arquivo do bundle antes de extrair ou ler qualquer
+  entrada. Bundle ausente, não regular, ilegível ou com sha256 diferente de
+  `expected-digest` encerra antes do staging, da renderização e de qualquer
+  leitura de conteúdo.
+- A extração ocorre em uma árvore privada: diretório absoluto, fora do workspace,
+  criado com permissão restrita. Em `check`, a árvore é descartável. Em `apply`,
+  render e aplicação usam a mesma árvore em caminho estável; ela é mantida
+  enquanto referenciada pelo stack ou catálogo. Nada é extraído sobre o checkout,
+  o bundle original ou o catálogo.
+- A extração recusa travessia (`..` ou caminho absoluto), link simbólico ou
+  físico, entrada que não seja arquivo regular ou diretório, nome duplicado e
+  normalização ambígua. Ambiguidade não é resolvida por "último vence".
+- A unidade verificada é a fonte dos arquivos versionados usados no render e
+  no apply. O `--env-file` real vem da configuração local; não há reextração, leitura
+  do bundle original nem mistura com o workspace entre check e apply.
+- `.env` real do host e profiles efetivos (`COMPOSE_PROFILES` ou equivalente
+  local) são preservados; o bundle nunca os sobrescreve. A mesma seleção e
+  validação de ambiente e profiles usada no render é refeita antes do `up`;
+  divergência falha antes de aplicar.
+- Depois da aplicação, a verificação final confirma o estado efetivo a partir da
+  mesma unidade verificada; só então o catálogo é escrito.
 
 ### Chamada única e ordem
 
@@ -242,12 +276,13 @@ outro processo precisam usar o mesmo caminho.
 A ordem é do instalador, não do produto; nenhum script ou hook de produto é
 chamado entre as etapas.
 
-1. Reconferir, sob o lock, manifesto, stacks, versão, digest único e bundle com
-   a mesma CLI. Divergência, arquivo ausente ou versão diferente de
-   `RELEASE_VERSION` encerram antes da coleta.
-2. Renderizar cada stack declarado, uma vez, com o Compose, o `project`
-   explícito (ou o `id`), o `env` como `--env-file` quando declarado e os
-   profiles efetivos do destino (`COMPOSE_PROFILES` ou equivalente local).
+1. Reconferir, sob o lock, manifesto, stacks, versão, digest único e o sha256
+   do arquivo do bundle antes de extrair. Divergência, arquivo ausente ou versão
+   diferente de `RELEASE_VERSION` encerram antes da extração e da coleta.
+2. Renderizar cada stack declarado, uma vez, a partir do staging verificado, com
+   o Compose, o `project` explícito (ou o `id`), o `env` como `--env-file` quando
+   declarado e os profiles efetivos do destino (`COMPOSE_PROFILES` ou equivalente
+   local).
    `enabled: false` também é renderizado e precisa ser válido; `enabled` decide
    apenas a aplicação. O render é escrito fora do repositório e não vai para
    log, resultado ou summary. O instalador não faz `source` nem `eval` do
@@ -267,9 +302,9 @@ chamado entre as etapas.
    com `0`.
 6. Em `mode: apply`, reconferir que o render efetivo é o mesmo usado no
    preflight; se profiles, ambiente, projeto ou arquivos mudaram, falhar antes
-   de aplicar. Aplicar somente os IDs habilitados, com os mesmos argumentos do
-   render; verificar o estado final; só então escrever o catálogo, se
-   configurado, e o resultado.
+   de aplicar. Aplicar somente os IDs habilitados, na mesma unidade verificada e
+   com os mesmos argumentos do render; verificar o estado final; só então
+   escrever o catálogo, se configurado, e o resultado.
 7. Em qualquer falha, sair diferente de `0`, registrar `ok: false` com códigos
    seguros e não escrever o catálogo. Não há rollback automático nem parada
    automática para "limpar" porta.
@@ -326,8 +361,9 @@ nunca escreve, cria ou apaga catálogo.
 | Entrada inválida, ambiente, modo ou runner proibido | Falha na pré-checagem; instalador não é chamado. |
 | Lock relativo/ausente, `flock` ausente, lock ocupado | `64`, `69` ou `75`; instalador não roda. |
 | Manifesto inválido, versão divergente, digest múltiplo ou diferente | Falha antes da aplicação. |
-| Artefato sem `file`, bundle ausente ou digest divergente | Falha antes da aplicação; nada é aplicado. |
-| Bundle alterado depois da pré-checagem | Falha no instalador, antes da coleta e da aplicação. |
+| Bundle ausente, não regular ou digest divergente | Falha antes da extração e da aplicação; nada é aplicado. |
+| Bundle alterado depois da pré-checagem | Falha no instalador antes da extração, da coleta e da aplicação. |
+| Travessia, link, duplicata ou entrada ambígua no bundle | Recusa antes da renderização; nada é lido, aplicado ou catalogado. |
 | Render ausente, extra, duplicado ou inválido | Bloqueio; nada é aplicado, mesmo sem portas de host. |
 | Publicação de host e `ss`/Docker indisponível ou saída não interpretável | Falha; inventário não é presumido vazio. |
 | Porta de host ocupada, inclusive pelo próprio stack | Todos os conflitos são listados; nada é aplicado; catálogo não é escrito. |
@@ -354,9 +390,11 @@ Registry e não desfaz aplicação.
 A prova da implementação futura usa somente fixture, sem produto real, Docker de
 produto, SSH ou host externo. O nome de exemplo é `exemplo`.
 
-A fixture em `fixtures/stack-workflow/` contém `release.yaml`, `stacks.yaml`,
-`bundle/`, `render/alpha.json`, `render/beta.json`, `ss.txt`, `docker.json` e
-`expected/catalog.yaml`. Ela injeta executáveis simulados de `compose`, `ss` e
+A fixture futura em `fixtures/stack-workflow/` (ainda inexistente neste
+repositório e criada pela tarefa de implementação) deverá conter `release.yaml`,
+`stacks.yaml`, `bundle.tar` com os arquivos versionados, `render/alpha.json`,
+`render/beta.json`, `ss.txt`, `docker.json`, `expected/catalog.yaml` e um `.env`
+local fora do bundle. Ela injeta executáveis simulados de `compose`, `ss` e
 `docker` no `PATH` e executa o instalador comum real; prova a fiação e a ordem,
 não um adaptador de produto.
 
@@ -367,10 +405,10 @@ não um adaptador de produto.
 2. Compose sem `ports` de host (só `expose`), com `ss` e Docker simulados como
    falha: `check` e `apply` seguem sem comparação de portas, mantendo validação,
    lock, aplicação e catálogo; `ports` inválido continua bloqueando.
-3. Pré-checagem recusa digest divergente, artefato sem `file`, digest múltiplo,
-   versão divergente, `mode` inválido, `catalog` em `check`, lock relativo,
-   catálogo dentro do workspace e runner hospedado fora de `test`; sem marcador
-   nem catálogo.
+3. Pré-checagem recusa digest divergente, bundle ausente ou não regular, digest
+   múltiplo, versão divergente, `mode` inválido, `catalog` em `check`, lock
+   relativo, catálogo dentro do workspace e runner hospedado fora de `test`; sem
+   marcador nem catálogo.
 4. Lock ocupado: segunda chamada sai `75`; instalador e marcador ausentes.
 5. Render ausente, extra ou duplicado; conflito com listener nativo; conflito
    com publicação só visível no Docker; conflito no mesmo lote; conflito com o
@@ -387,6 +425,10 @@ não um adaptador de produto.
    job falha; nenhuma saída de sucesso.
 9. Catálogo: falha de check e falha de verificação deixam o arquivo byte a byte
    igual; sucesso preserva vizinhos e não remove ID ausente do manifesto.
+10. Bundle com travessia, link, duplicata ou entrada ambígua: recusa antes de
+    ler entradas; o staging privado não permanece; nada é renderizado, aplicado
+    ou catalogado. O `.env` local e os profiles efetivos fora do bundle
+    continuam valendo e não são sobrescritos.
 
 Prova local da camada, sem host:
 
@@ -406,4 +448,5 @@ adicionado ao `self-test.yml` por este recorte.
 
 A prova desta entrega documental é `git diff --check` e a leitura dos pontos
 alterados; nenhum workflow, código, ref ou tag é alterado e nenhum host ou
-sandbox é acessado.
+sandbox é acessado. A tag `v1`, o padrão `platform-ref: v1` e o fluxo AYHA
+permanecem intocados.
