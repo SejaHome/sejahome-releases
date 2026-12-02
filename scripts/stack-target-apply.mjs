@@ -29,6 +29,17 @@
  *   - `timeoutMs` é a única opção numérica aceita. Chaves desconhecidas,
  *     valores de função e planos mutáveis são recusados.
  *
+ * Recorte de parada:
+ *   - `stopStackTargets({ plan, manifest, appliedIds, timeoutMs })` é uma
+ *     função separada e opcional; não altera o comportamento de
+ *     `applyStackTargets` e não é chamada pelo instalador;
+ *   - usa o mesmo `cwd`, `executable`, `argv` e `env` do plano do render e
+ *     executa somente `[...argv, 'stop']` para os alvos habilitados listados em
+ *     `appliedIds`; nunca aplica `down`, `rm`, `--volumes` ou `-v`;
+ *   - `appliedIds` precisa ser subconjunto dos IDs do plano/manifesto, sem
+ *     duplicidade, e todos precisam estar habilitados;
+ *   - a falha segue o mesmo contrato seguro de erro, sem expor saída.
+ *
  * Limites deste recorte:
  *   - não é chamado pelo instalador, não verifica estado final, não escreve
  *     catálogo/resultado e não faz rollback;
@@ -47,6 +58,9 @@ const MAX_TIMEOUT_MS = 1_800_000;
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001F\u007F]/;
 
 const ALLOWED_OPTIONS = new Set(['plan', 'manifest', 'preflight', 'timeoutMs']);
+const STOP_ALLOWED_OPTIONS = new Set(['plan', 'manifest', 'appliedIds', 'timeoutMs']);
+
+const FORBIDDEN_STOP_ARGUMENTS = new Set(['down', 'rm', '-v', '--volumes']);
 
 /**
  * Erro seguro da aplicação. `message` nunca inclui stdout, stderr, ambiente,
@@ -126,6 +140,141 @@ export async function applyStackTargets(options) {
     applied: Object.freeze(applied),
     skipped: Object.freeze(skipped),
   });
+}
+
+/**
+ * Para somente os alvos habilitados informados em `appliedIds`, usando o mesmo
+ * alvo do plano do render. Executa `[...argv, 'stop']`, sem lista de serviços,
+ * de modo que o Compose pare apenas os serviços do projeto do alvo e nunca
+ * execute `down` ou remova volumes.
+ *
+ * @param {{
+ *   plan: Readonly<{
+ *     root: string,
+ *     stacks: readonly Readonly<{
+ *       id: string,
+ *       cwd: string,
+ *       executable: string,
+ *       argv: readonly string[],
+ *       env: Readonly<Record<string, string | undefined>>,
+ *     }>[],
+ *   }>,
+ *   manifest: Readonly<{
+ *     schema: 1,
+ *     stacks: readonly Readonly<{ id: string, enabled?: boolean }>[],
+ *   }>,
+ *   appliedIds: readonly string[],
+ *   timeoutMs?: number,
+ * }} options
+ * @returns {Promise<Readonly<{ stopped: readonly string[] }>>}
+ */
+export async function stopStackTargets(options) {
+  const { plan, manifest, appliedIds, timeoutMs } = readStopOptions(options);
+  const targetPlan = readPlan(plan);
+  const targetManifest = readManifest(manifest);
+  const targets = readStopTargets(appliedIds, targetPlan, targetManifest);
+
+  const stopped = [];
+  for (const target of targets) {
+    await runComposeCommand(target, timeoutMs, stopped, STOP_COMMAND);
+    stopped.push(target.id);
+  }
+
+  return Object.freeze({ stopped: Object.freeze(stopped) });
+}
+
+const STOP_COMMAND = Object.freeze({
+  extraArgs: Object.freeze(['stop']),
+  timeoutCode: 'stop-timeout',
+  timeoutMessage: 'parada do Compose expirou',
+  unavailableCode: 'stop-compose-unavailable',
+  unavailableMessage: 'Compose indisponível para parar',
+  failedCode: 'stop-failed',
+  failedMessage: 'Compose stop falhou',
+});
+
+function readStopOptions(options) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new StackTargetApplyError('stop-input-invalid', 'opções de parada inválidas');
+  }
+
+  for (const key of Object.keys(options)) {
+    if (!STOP_ALLOWED_OPTIONS.has(key)) {
+      throw new StackTargetApplyError(
+        'stop-external-not-allowed',
+        'opção não aceita: argumento externo é proibido',
+      );
+    }
+  }
+
+  for (const key of STOP_ALLOWED_OPTIONS) {
+    if (typeof options[key] === 'function') {
+      throw new StackTargetApplyError(
+        'stop-external-not-allowed',
+        'callback não é aceito na parada',
+      );
+    }
+  }
+
+  return {
+    plan: options.plan,
+    manifest: options.manifest,
+    appliedIds: options.appliedIds,
+    timeoutMs: normalizeTimeout(options.timeoutMs, 'stop-input-invalid'),
+  };
+}
+
+function readStopTargets(appliedIds, plan, manifest) {
+  if (!Array.isArray(appliedIds) || !appliedIds.every((id) => typeof id === 'string')) {
+    throw new StackTargetApplyError('stop-coverage-invalid', 'IDs aplicados inválidos');
+  }
+
+  const planIds = plan.stacks.map((entry) => entry.id);
+  if (
+    planIds.length !== manifest.ids.length ||
+    planIds.some((id, index) => id !== manifest.ids[index])
+  ) {
+    throw new StackTargetApplyError(
+      'stop-coverage-invalid',
+      'plano e manifesto não cobrem exatamente os mesmos stacks; nada foi parado',
+    );
+  }
+
+  const requested = new Set();
+  for (const id of appliedIds) {
+    if (requested.has(id)) {
+      throw new StackTargetApplyError('stop-coverage-invalid', 'ID repetido em appliedIds', {
+        id,
+      });
+    }
+    requested.add(id);
+
+    if (!manifest.enabledById.has(id)) {
+      throw new StackTargetApplyError('stop-coverage-invalid', `${id}: ID fora do plano`, { id });
+    }
+    if (!manifest.enabledById.get(id)) {
+      throw new StackTargetApplyError(
+        'stop-coverage-invalid',
+        `${id}: alvo desabilitado não pode ser parado`,
+        { id },
+      );
+    }
+  }
+
+  const targets = [];
+  for (const target of plan.stacks) {
+    if (!requested.has(target.id)) continue;
+
+    if (target.argv.some((argument) => FORBIDDEN_STOP_ARGUMENTS.has(argument))) {
+      throw new StackTargetApplyError('stop-coverage-invalid', `${target.id}: argv destrutivo`, {
+        id: target.id,
+      });
+    }
+
+    targets.push(target);
+  }
+
+  return targets;
 }
 
 function readOptions(options) {
@@ -329,10 +478,10 @@ function verifyCoverage(plan, manifest, preflight) {
   }
 }
 
-function normalizeTimeout(value) {
+function normalizeTimeout(value, code = 'apply-input-invalid') {
   if (value === undefined) return DEFAULT_TIMEOUT_MS;
   if (!Number.isInteger(value) || value <= 0 || value > MAX_TIMEOUT_MS) {
-    throw new StackTargetApplyError('apply-input-invalid', 'timeoutMs inválido');
+    throw new StackTargetApplyError(code, 'timeoutMs inválido');
   }
   return value;
 }
@@ -341,9 +490,19 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+const UP_COMMAND = Object.freeze({
+  extraArgs: Object.freeze(['up', '-d']),
+  timeoutCode: 'apply-timeout',
+  timeoutMessage: 'aplicação do Compose expirou',
+  unavailableCode: 'apply-compose-unavailable',
+  unavailableMessage: 'Compose indisponível para aplicar',
+  failedCode: 'apply-failed',
+  failedMessage: 'Compose up falhou',
+});
+
 /**
- * Executa `up -d` para um alvo. Saída e erro do processo filho são ignorados
- * por completo; nenhum conteúdo bruto é capturado ou propagado.
+ * Executa uma etapa do Compose para um alvo. Saída e erro do processo filho são
+ * ignorados por completo; nenhum conteúdo bruto é capturado ou propagado.
  *
  * @param {Readonly<{
  *   id: string,
@@ -353,11 +512,20 @@ function isRecord(value) {
  *   env: Readonly<Record<string, string | undefined>>,
  * }>} target
  * @param {number} timeoutMs
- * @param {readonly string[]} applied
+ * @param {readonly string[]} completed IDs concluídos até aqui
+ * @param {Readonly<{
+ *   extraArgs: readonly string[],
+ *   timeoutCode: string,
+ *   timeoutMessage: string,
+ *   unavailableCode: string,
+ *   unavailableMessage: string,
+ *   failedCode: string,
+ *   failedMessage: string,
+ * }>} command
  * @returns {Promise<void>}
  */
-function runComposeUp(target, timeoutMs, applied) {
-  const args = [...target.argv, 'up', '-d'];
+function runComposeCommand(target, timeoutMs, completed, command) {
+  const args = [...target.argv, ...command.extraArgs];
   const id = target.id;
 
   return new Promise((resolvePromise, rejectPromise) => {
@@ -375,9 +543,9 @@ function runComposeUp(target, timeoutMs, applied) {
     const timer = setTimeout(() => {
       fail(
         new StackTargetApplyError(
-          'apply-timeout',
-          `${id}: aplicação do Compose expirou`,
-          { id, applied: [...applied] },
+          command.timeoutCode,
+          `${id}: ${command.timeoutMessage}`,
+          { id, applied: [...completed] },
         ),
       );
     }, timeoutMs);
@@ -392,9 +560,9 @@ function runComposeUp(target, timeoutMs, applied) {
     } catch {
       fail(
         new StackTargetApplyError(
-          'apply-compose-unavailable',
-          `${id}: Compose indisponível para aplicar`,
-          { id, applied: [...applied] },
+          command.unavailableCode,
+          `${id}: ${command.unavailableMessage}`,
+          { id, applied: [...completed] },
         ),
       );
       return;
@@ -403,9 +571,9 @@ function runComposeUp(target, timeoutMs, applied) {
     child.on('error', () => {
       fail(
         new StackTargetApplyError(
-          'apply-compose-unavailable',
-          `${id}: Compose indisponível para aplicar`,
-          { id, applied: [...applied] },
+          command.unavailableCode,
+          `${id}: ${command.unavailableMessage}`,
+          { id, applied: [...completed] },
         ),
       );
     });
@@ -420,12 +588,28 @@ function runComposeUp(target, timeoutMs, applied) {
       }
 
       fail(
-        new StackTargetApplyError('apply-failed', `${id}: Compose up falhou`, {
+        new StackTargetApplyError(command.failedCode, `${id}: ${command.failedMessage}`, {
           id,
           ...(typeof code === 'number' ? { exitCode: code } : {}),
-          applied: [...applied],
+          applied: [...completed],
         }),
       );
     });
   });
+}
+
+/**
+ * @param {Readonly<{
+ *   id: string,
+ *   cwd: string,
+ *   executable: string,
+ *   argv: readonly string[],
+ *   env: Readonly<Record<string, string | undefined>>,
+ * }>} target
+ * @param {number} timeoutMs
+ * @param {readonly string[]} applied
+ * @returns {Promise<void>}
+ */
+function runComposeUp(target, timeoutMs, applied) {
+  return runComposeCommand(target, timeoutMs, applied, UP_COMMAND);
 }

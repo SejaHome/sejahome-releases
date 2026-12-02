@@ -51,6 +51,10 @@ type ApplyResult = {
   readonly skipped: readonly string[];
 };
 
+type StopResult = {
+  readonly stopped: readonly string[];
+};
+
 type ApplyErrorShape = Error & {
   readonly code: string;
   readonly id?: string;
@@ -60,6 +64,7 @@ type ApplyErrorShape = Error & {
 
 type ApplyModule = {
   readonly applyStackTargets: (options: Record<string, unknown>) => Promise<ApplyResult>;
+  readonly stopStackTargets: (options: Record<string, unknown>) => Promise<StopResult>;
   readonly StackTargetApplyError: new (...args: never[]) => ApplyErrorShape;
 };
 
@@ -72,7 +77,7 @@ type RenderModule = {
 
 const applyModule = (await import(APPLY_URL)) as ApplyModule;
 const renderModule = (await import(RENDER_URL)) as RenderModule;
-const { applyStackTargets } = applyModule;
+const { applyStackTargets, stopStackTargets } = applyModule;
 const { renderStackTargetsWithPlan } = renderModule;
 
 type Fixture = {
@@ -97,10 +102,12 @@ const COMPOSE_BODY = [
   'compose_file=',
   'previous=',
   'is_up=0',
+  'is_stop=0',
   'for arg in "$@"; do',
   '  if [ "$previous" = "--project-name" ]; then project=$arg; fi',
   '  if [ "$previous" = "-f" ]; then compose_file=$arg; fi',
   '  if [ "$arg" = "up" ]; then is_up=1; fi',
+  '  if [ "$arg" = "stop" ]; then is_stop=1; fi',
   '  previous=$arg',
   'done',
   'if [ "$is_up" -eq 1 ]; then',
@@ -108,6 +115,14 @@ const COMPOSE_BODY = [
   '    printf "SAIDA-BRUTA-NAO-VAZAR\\n"',
   '    printf "ERRO-BRUTO-SEGREDO-NAO-VAZAR\\n" >&2',
   '    exit 7',
+  '  fi',
+  '  exit 0',
+  'fi',
+  'if [ "$is_stop" -eq 1 ]; then',
+  '  if [ -n "${FAKE_COMPOSE_FAIL_STOP_PROJECT:-}" ] && [ "$project" = "$FAKE_COMPOSE_FAIL_STOP_PROJECT" ]; then',
+  '    printf "SAIDA-BRUTA-NAO-VAZAR\\n"',
+  '    printf "ERRO-BRUTO-SEGREDO-NAO-VAZAR\\n" >&2',
+  '    exit 9',
   '  fi',
   '  exit 0',
   'fi',
@@ -413,4 +428,137 @@ test('recusa callback, argumento externo e timeout inválido antes de qualquer u
 
   assert.deepEqual(readInvocations(log), afterRender);
   assert.deepEqual(upInvocations(readInvocations(log)), []);
+});
+
+function stopInvocations(invocations: readonly Invocation[]): Invocation[] {
+  return invocations.filter((invocation) => invocation.args.includes('stop'));
+}
+
+test('para somente alvos habilitados com argv exato do plano e projeto do render', async (t) => {
+  const { dir, root } = makeBundle(t, {
+    'stacks/alpha/compose.yaml': 'services: {}\n',
+    'stacks/beta/compose.yaml': 'services: {}\n',
+    'stacks/gamma/compose.yaml': 'services: {}\n',
+  });
+  const docker = writeExecutable(dir, 'docker', COMPOSE_BODY);
+  const log = join(dir, 'compose.log');
+  withEnv(t, { FAKE_COMPOSE_LOG: log });
+
+  const manifest = asManifest(
+    stackManifest([
+      { id: 'alpha', compose: 'stacks/alpha/compose.yaml', project: 'alpha-dev' },
+      { id: 'beta', compose: 'stacks/beta/compose.yaml', enabled: false },
+      { id: 'gamma', compose: 'stacks/gamma/compose.yaml' },
+    ]),
+  );
+  const { plan } = await renderStackTargetsWithPlan({ manifest, root, compose: docker });
+
+  const result = await stopStackTargets({
+    plan,
+    manifest,
+    appliedIds: ['gamma', 'alpha'],
+  });
+
+  assert.deepEqual(result.stopped, ['alpha', 'gamma']);
+  assert.ok(Object.isFrozen(result));
+  assert.ok(Object.isFrozen(result.stopped));
+
+  const stops = stopInvocations(readInvocations(log));
+  assert.equal(stops.length, 2);
+  for (const [index, entry] of plan.stacks
+    .filter((candidate) => candidate.id !== 'beta')
+    .entries()) {
+    const invocation = stops[index];
+    assert.ok(invocation);
+    assert.equal(invocation.cwd, entry.cwd);
+    assert.equal(invocation.profiles, '');
+    assert.deepEqual(invocation.args, [...entry.argv, 'stop']);
+    assert.ok(!invocation.args.some((argument) =>
+      ['down', 'rm', '-v', '--volumes'].includes(argument)));
+  }
+  assert.deepEqual(
+    stops.map((invocation) => invocation.args[upAvailableProjectIndex(invocation.args)]),
+    ['alpha-dev', 'gamma'],
+  );
+  assert.deepEqual(upInvocations(readInvocations(log)), []);
+});
+
+test('parada recusa cobertura inválida e argumento externo sem chamar stop', async (t) => {
+  const { dir, root } = makeBundle(t, {
+    'stacks/alpha/compose.yaml': 'services: {}\n',
+    'stacks/beta/compose.yaml': 'services: {}\n',
+  });
+  const docker = writeExecutable(dir, 'docker', COMPOSE_BODY);
+  const log = join(dir, 'compose.log');
+  withEnv(t, { FAKE_COMPOSE_LOG: log });
+
+  const manifest = asManifest(
+    stackManifest([
+      { id: 'alpha', compose: 'stacks/alpha/compose.yaml' },
+      { id: 'beta', compose: 'stacks/beta/compose.yaml', enabled: false },
+    ]),
+  );
+  const { plan } = await renderStackTargetsWithPlan({ manifest, root, compose: docker });
+  const afterRender = readInvocations(log);
+
+  await assert.rejects(
+    stopStackTargets({ plan, manifest, appliedIds: ['alpha', 'beta'] }),
+    isCode('stop-coverage-invalid'),
+  );
+  await assert.rejects(
+    stopStackTargets({ plan, manifest, appliedIds: ['alpha', 'alpha'] }),
+    isCode('stop-coverage-invalid'),
+  );
+  await assert.rejects(
+    stopStackTargets({ plan, manifest, appliedIds: ['desconhecido'] }),
+    isCode('stop-coverage-invalid'),
+  );
+  await assert.rejects(
+    stopStackTargets({ plan, manifest, appliedIds: ['alpha'], argv: ['compose', 'stop'] }),
+    isCode('stop-external-not-allowed'),
+  );
+  await assert.rejects(
+    stopStackTargets({ plan, manifest, appliedIds: ['alpha'], timeoutMs: 0 }),
+    isCode('stop-input-invalid'),
+  );
+
+  assert.deepEqual(readInvocations(log), afterRender);
+  assert.deepEqual(stopInvocations(readInvocations(log)), []);
+});
+
+test('falha da parada é propagada sem vazar stdout, stderr ou ambiente', async (t) => {
+  const { dir, root } = makeBundle(t, {
+    'stacks/alpha/compose.yaml': 'services: {}\n',
+    'stacks/beta/compose.yaml': 'services: {}\n',
+  });
+  const docker = writeExecutable(dir, 'docker', COMPOSE_BODY);
+  const log = join(dir, 'compose.log');
+  withEnv(t, { FAKE_COMPOSE_LOG: log, FAKE_COMPOSE_FAIL_STOP_PROJECT: 'alpha' });
+
+  const manifest = asManifest(
+    stackManifest([
+      { id: 'alpha', compose: 'stacks/alpha/compose.yaml' },
+      { id: 'beta', compose: 'stacks/beta/compose.yaml' },
+    ]),
+  );
+  const { plan } = await renderStackTargetsWithPlan({ manifest, root, compose: docker });
+
+  const error = await rejectionOf(
+    stopStackTargets({ plan, manifest, appliedIds: ['alpha', 'beta'] }),
+  );
+
+  assert.equal(error.code, 'stop-failed');
+  assert.equal(error.id, 'alpha');
+  assert.equal(error.exitCode, 9);
+  assert.deepEqual(error.applied, []);
+
+  const serialized = `${error.message}\n${String(error.stack)}\n${JSON.stringify(error)}`;
+  assert.ok(!serialized.includes('BRUTO'));
+  assert.ok(!serialized.includes('VAZAR'));
+  assert.ok(!Object.prototype.hasOwnProperty.call(error, 'stdout'));
+  assert.ok(!Object.prototype.hasOwnProperty.call(error, 'stderr'));
+
+  const stops = stopInvocations(readInvocations(log));
+  assert.equal(stops.length, 1);
+  assert.equal(stops[0]?.args[upAvailableProjectIndex(stops[0].args)], 'alpha');
 });
