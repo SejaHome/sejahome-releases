@@ -28,7 +28,7 @@ on:
         required: true
         type: string
       mode:
-        description: 'check ou apply. Apply remoto restrito ao ambiente test durante homologação.'
+        description: 'check ou apply. Apply em production exige destino aprovado no ambiente do chamador.'
         required: false
         type: string
         default: check
@@ -212,6 +212,10 @@ jobs:
           ASSIGNED_IDS: ${{ inputs.assigned-ids }}
           CONFIG_ROOT: ${{ inputs.config-root }}
           REMOTE_CHECK_HOST: ${{ inputs['target-ssh-host'] }}
+          REMOTE_EXPECTED_HOSTNAME: ${{ inputs['target-ssh-expected-hostname'] }}
+          PRODUCTION_TARGET: ${{ vars.STACK_PRODUCTION_TARGET }}
+          PRODUCTION_RUNNER: ${{ vars.STACK_PRODUCTION_RUNNER }}
+          CALLER_PRIVATE: ${{ github.event.repository.private }}
           RUNNER_JSON: ${{ inputs.runs-on }}
           TARGET_REF: ${{ inputs.target-ref || github.sha }}
           PLATFORM_REF: ${{ inputs.platform-ref }}
@@ -265,8 +269,19 @@ jobs:
           case "$RELEASE_MODE" in
             check) ;;
             apply)
-              [ "$RELEASE_ENV" = test ] && [ -n "$REMOTE_CHECK_HOST" ] \
-                || fail 'apply durante homologação exige environment=test e destino SSH'
+              [ -n "$REMOTE_CHECK_HOST" ] || fail 'apply exige destino SSH'
+              case "$RELEASE_ENV" in
+                test) ;;
+                production)
+                  [ "$CALLER_PRIVATE" = true ] || fail 'apply em produção exige chamador privado'
+                  [ -n "$RUNNER_LOCK_ROOT" ] && [ -n "$RUNNER_LOCK_DESTINATION" ] || fail 'apply em produção exige lock central'
+                  [ -n "$PRODUCTION_RUNNER" ] && [ "$RUNNER_NAME" = "$PRODUCTION_RUNNER" ] || fail 'runner de produção não aprovado'
+                  [ -n "$PRODUCTION_TARGET" ] &&
+                    [ "$PRODUCTION_TARGET" = "$RUNNER_LOCK_DESTINATION/$REMOTE_CHECK_HOST/$REMOTE_EXPECTED_HOSTNAME" ] \
+                    || fail 'destino de produção não aprovado'
+                  ;;
+                *) fail 'apply disponível somente em test e production' ;;
+              esac
               ;;
             *) fail "mode inválido: use check ou apply" ;;
           esac
