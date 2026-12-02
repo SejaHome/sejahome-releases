@@ -670,6 +670,8 @@ jobs:
         id: remote-check
         if: steps.target-identity.outcome == 'success'
         env:
+          RELEASE_STACK_CATALOG: ${{ inputs.mode == 'apply' && inputs.catalog || '' }}
+          RELEASE_STACK_ASSIGNED_IDS: ${{ inputs.mode == 'apply' && inputs.assigned-ids || '' }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_DIGEST: ${{ inputs.expected-digest }}
           RELEASE_STACK_CONFIG_ROOT: ${{ inputs.config-root }}
@@ -697,7 +699,8 @@ jobs:
           let decision;
           try {
             const input = JSON.parse(readFileSync(`${result}.collection`, 'utf8'));
-            if (Object.keys(input).sort().join(',') !== 'occupations,requests') throw new Error();
+            const keys = Object.keys(input).sort().join(',');
+            if (!['occupations,requests', 'associations,occupations,requests'].includes(keys)) throw new Error();
             decision = compareStackPorts(input);
           } catch {
             console.error('Coleta de portas ausente ou inválida; aplicação não autorizada.');

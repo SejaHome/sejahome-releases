@@ -106,7 +106,7 @@ function assertNoControlWhitespace(value, label) {
  *
  * @param {string} text
  */
-function parseCatalog(text) {
+export function parseCatalog(text) {
   if (typeof text !== 'string') {
     fail('invalid-input', 'o catálogo existente precisa ser texto');
   }

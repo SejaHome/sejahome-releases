@@ -417,6 +417,7 @@ if [ "$phase" = apply ]; then
   unset RELEASE_STACK_COLLECT
 else
   export RELEASE_STACK_COLLECT=1
+  export RELEASE_STACK_ASSOCIATION_CATALOG="${10}" RELEASE_STACK_ASSOCIATION_IDS="${11}"
 fi
 RELEASE_MODE="$phase" RELEASE_MANIFEST="$stage/release.yaml" RELEASE_BUNDLE="$stage/bundle" \
   RELEASE_VERSION="$5" RELEASE_DIGEST="$6" RELEASE_LOCK="$stage/check.lock" RELEASE_RESULT="$result" \

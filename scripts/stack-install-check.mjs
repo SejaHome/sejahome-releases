@@ -47,6 +47,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
+import { parseCatalog } from './stack-target-catalog.mjs';
 import { join, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -624,7 +625,28 @@ async function main(env) {
       const occupations = destination.map(({
         hostPort, protocol, owner, state, hostIp, composeProject, composeService, ssListener,
       }) => ({ hostPort, protocol, owner, state, hostIp, composeProject, composeService, ssListener }));
-      return writeResult(config.resultPath, { requests, occupations }) ? 0 : 70;
+      const catalogPath = process.env.RELEASE_STACK_ASSOCIATION_CATALOG;
+      if (!catalogPath) return writeResult(config.resultPath, { requests, occupations }) ? 0 : 70;
+      if (!catalogPath.startsWith('/')) {
+        return refuseBundle('catalog-path-invalid', 'catálogo de associação precisa ser absoluto');
+      }
+      const catalog = readCatalogText(catalogPath);
+      if (!catalog.ok) return refuseBundle('catalog-read-failed', 'não foi possível ler o catálogo');
+      let associations = [];
+      try {
+        if (catalog.text !== null) {
+          const { entries } = parseCatalog(catalog.text);
+          const assigned = JSON.parse(process.env.RELEASE_STACK_ASSOCIATION_IDS || '[]');
+          if (!Array.isArray(assigned) || assigned.some((id) => typeof id !== 'string')) throw new Error();
+          associations = stacks.stacks.flatMap(({ id, project = id, enabled }) =>
+            enabled !== false && assigned.includes(id) &&
+            entries.some((entry) => entry.id === id && entry.project === project && entry.enabled)
+              ? [{ stack: id, project }] : []);
+        }
+      } catch {
+        return refuseBundle('catalog-invalid', 'catálogo operacional inválido');
+      }
+      return writeResult(config.resultPath, { requests, occupations, associations }) ? 0 : 70;
     }
     if (!final.ok) {
       const payload = {
