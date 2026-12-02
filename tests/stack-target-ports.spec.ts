@@ -19,6 +19,7 @@ const SCRIPT = fileURLToPath(
 const TEMP_ROOT = '/tmp/opencode';
 const NODE_DIR = dirname(process.execPath);
 const CONTAINER_ID = 'a'.repeat(64);
+const CONTAINER_ID_B = 'b'.repeat(64);
 
 type Fixture = {
   readonly dir: string;
@@ -144,16 +145,47 @@ function expectedIds(): string {
   return `${CONTAINER_ID}\n`;
 }
 
-function inspectOne(ports: Record<string, unknown>, name = '/alpha'): string {
-  return JSON.stringify([
-    {
-      Id: CONTAINER_ID,
-      Name: name,
+type InspectContainer = {
+  readonly id?: string;
+  readonly name?: string;
+  readonly labels?: Readonly<Record<string, string>>;
+  readonly ports: Record<string, unknown>;
+};
+
+function inspectContainers(containers: readonly InspectContainer[]): string {
+  return JSON.stringify(
+    containers.map((container) => ({
+      Id: container.id ?? CONTAINER_ID,
+      Name: container.name ?? '/alpha',
       State: { Running: true },
-      NetworkSettings: { Ports: ports },
-    },
-  ]);
+      Config: { Labels: container.labels ?? {} },
+      NetworkSettings: { Ports: container.ports },
+    })),
+  );
 }
+
+function inspectOne(ports: Record<string, unknown>, name = '/alpha'): string {
+  return inspectContainers([{ ports, name }]);
+}
+
+test('labels distinguem projetos e ss preserva listener sem identidade', () => {
+  const { result, inventory } = runFixture({
+    ss: 'tcp LISTEN 0 128 0.0.0.0:8082 0.0.0.0:*\n',
+    ps: `${CONTAINER_ID}\n${CONTAINER_ID_B}\n`,
+    inspect: inspectContainers([
+      { name: '/nome-arbitrario', labels: { 'com.docker.compose.project': 'alpha', 'com.docker.compose.service': 'web' },
+        ports: { '80/tcp': [{ HostIp: '0.0.0.0', HostPort: '8080' }] } },
+      { id: CONTAINER_ID_B, name: '/outro-nome', labels: { 'com.docker.compose.project': 'beta', 'com.docker.compose.service': 'web' },
+        ports: { '80/tcp': [{ HostIp: '0.0.0.0', HostPort: '8081' }] } },
+    ]),
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(inventory, [
+    { hostPort: 8080, protocol: 'tcp', owner: 'nome-arbitrario', state: 'published', hostIp: '0.0.0.0', composeProject: 'alpha', composeService: 'web' },
+    { hostPort: 8081, protocol: 'tcp', owner: 'outro-nome', state: 'published', hostIp: '0.0.0.0', composeProject: 'beta', composeService: 'web' },
+    { hostPort: 8082, protocol: 'tcp', state: 'occupied', hostIp: '0.0.0.0', ssListener: true },
+  ]);
+});
 
 test('união deduplica ss e Docker preservando o ocupante identificável', () => {
   const { result, inventory } = runFixture({
@@ -178,6 +210,7 @@ test('união deduplica ss e Docker preservando o ocupante identificável', () =>
       owner: 'alpha',
       state: 'published',
       hostIp: '0.0.0.0',
+      ssListener: true,
     },
     {
       hostPort: 8081,
@@ -191,6 +224,7 @@ test('união deduplica ss e Docker preservando o ocupante identificável', () =>
       protocol: 'udp',
       state: 'occupied',
       hostIp: '0.0.0.0',
+      ssListener: true,
     },
   ]);
 
@@ -254,12 +288,14 @@ test('listeners-only com IPv6, wildcard, TCP e UDP', () => {
       protocol: 'udp',
       state: 'occupied',
       hostIp: '*',
+      ssListener: true,
     },
     {
       hostPort: 8080,
       protocol: 'tcp',
       state: 'occupied',
       hostIp: '::1',
+      ssListener: true,
     },
   ]);
 });

@@ -8,7 +8,9 @@
 # `src/stack-ports.ts`:
 #
 #   [{ "hostPort": 8080, "protocol": "tcp", "owner": "container",
-#      "state": "published|occupied", "hostIp": "0.0.0.0" }]
+#      "composeProject": "stack", "composeService": "web",
+#      "state": "published|occupied", "hostIp": "0.0.0.0",
+#      "ssListener": true }]
 #
 # O inventário é a união de duas fontes, deduplicada por (hostPort, protocol):
 #
@@ -17,6 +19,13 @@
 #     `docker inspect`. O estado vem do Docker, não do `ss`; assim uma
 #     publicação continua visível mesmo quando o Docker não usa `docker-proxy`
 #     ou quando o listener não aparece como socket nativo.
+#
+# A proveniência não é apagada pela dedup: `ssListener: true` registra que havia
+# listener nativo do `ss` na mesma porta/protocolo. A identidade Docker é
+# evidenciada pelos labels oficiais `com.docker.compose.project` e
+# `com.docker.compose.service` (nunca pelo nome do container), expostos como
+# `composeProject`/`composeService`. Container sem esses labels permanece
+# publicado, mas sem identidade Compose.
 #
 # `owner` é o nome do container quando identificável; em listeners nativos,
 # sem `-p`, o dono não é coletado. `state` e `hostIp` são informativos e não
@@ -66,7 +75,7 @@ collection_error() {
 
 if [ "$#" -gt 0 ]; then
   if [ "$#" -eq 1 ] && { [ "$1" = "--help" ] || [ "$1" = "-h" ]; }; then
-    sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
   fi
   usage_error "não aceita argumentos; redirecione a saída padrão"
@@ -150,9 +159,12 @@ function entryFor(hostPort, protocol) {
       hostPort,
       protocol,
       owners: new Set(),
+      composeProjects: new Set(),
+      composeServices: new Set(),
       hostIps: new Set(),
       published: false,
       occupied: false,
+      ssListener: false,
     };
     entries.set(key, entry);
   }
@@ -164,11 +176,24 @@ function addEntry(hostPort, protocol, details) {
   if (typeof details.owner === 'string' && details.owner !== '') {
     entry.owners.add(details.owner);
   }
+  if (
+    typeof details.composeProject === 'string' &&
+    details.composeProject !== ''
+  ) {
+    entry.composeProjects.add(details.composeProject);
+  }
+  if (
+    typeof details.composeService === 'string' &&
+    details.composeService !== ''
+  ) {
+    entry.composeServices.add(details.composeService);
+  }
   if (typeof details.hostIp === 'string' && details.hostIp !== '') {
     entry.hostIps.add(details.hostIp);
   }
   if (details.state === 'published') entry.published = true;
   if (details.state === 'occupied') entry.occupied = true;
+  if (details.source === 'ss') entry.ssListener = true;
 }
 
 function parsePortText(value) {
@@ -249,6 +274,7 @@ ssLines.forEach((rawLine, index) => {
   addEntry(address.hostPort, protocol, {
     state: 'occupied',
     hostIp: address.hostIp,
+    source: 'ss',
   });
 });
 
@@ -282,6 +308,35 @@ if (inspect.length !== expectedIds.length) {
 const expected = new Set(expectedIds);
 const seen = new Set();
 
+function readComposeIdentity(item) {
+  const config = item.Config;
+  if (config === undefined || config === null) return {};
+  if (typeof config !== 'object' || Array.isArray(config)) {
+    fail('Config inválido em docker inspect');
+  }
+
+  const labels = config.Labels;
+  if (labels === undefined || labels === null) return {};
+  if (typeof labels !== 'object' || Array.isArray(labels)) {
+    fail('Config.Labels inválido em docker inspect');
+  }
+
+  const identity = {};
+  const fields = [
+    ['com.docker.compose.project', 'composeProject'],
+    ['com.docker.compose.service', 'composeService'],
+  ];
+  for (const [key, field] of fields) {
+    const value = labels[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'string' || value.trim() === '') {
+      fail(`label ${key} inválida em docker inspect`);
+    }
+    identity[field] = value;
+  }
+  return identity;
+}
+
 for (const item of inspect) {
   if (typeof item !== 'object' || item === null || Array.isArray(item)) {
     fail('entrada de docker inspect inválida');
@@ -314,6 +369,8 @@ for (const item of inspect) {
   }
   const owner = name.replace(/^\//, '');
   if (owner === '') fail('nome de container inválido em docker inspect');
+
+  const composeIdentity = readComposeIdentity(item);
 
   const network = item.NetworkSettings;
   if (
@@ -380,6 +437,7 @@ for (const item of inspect) {
         state: 'published',
         owner,
         hostIp,
+        ...composeIdentity,
       });
     }
   }
@@ -388,13 +446,22 @@ for (const item of inspect) {
 const inventory = [...entries.values()]
   .map((entry) => {
     const owners = [...entry.owners].sort();
+    const composeProjects = [...entry.composeProjects].sort();
+    const composeServices = [...entry.composeServices].sort();
     const hostIps = [...entry.hostIps].sort();
     return {
       hostPort: entry.hostPort,
       protocol: entry.protocol,
       ...(owners.length === 0 ? {} : { owner: owners.join(',') }),
+      ...(composeProjects.length === 0
+        ? {}
+        : { composeProject: composeProjects.join(',') }),
+      ...(composeServices.length === 0
+        ? {}
+        : { composeService: composeServices.join(',') }),
       state: entry.published ? 'published' : 'occupied',
       ...(hostIps.length === 0 ? {} : { hostIp: hostIps[0] }),
+      ...(entry.ssListener ? { ssListener: true } : {}),
     };
   })
   .sort((a, b) => {
