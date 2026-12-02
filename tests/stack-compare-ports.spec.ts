@@ -5,16 +5,32 @@ import {
   compareStackPorts,
   type RequestedStackPort,
   type StackComparePortsInput,
+  type StackProjectAssociation,
 } from '../cli/stack-compare-ports.js';
 import type { DestinationPort } from '../src/stack-ports.js';
 
 function input(
   requests: readonly unknown[],
   occupations: readonly unknown[] = [],
+  associations?: readonly unknown[],
 ): StackComparePortsInput {
   return {
     requests: requests as readonly RequestedStackPort[],
     occupations: occupations as readonly DestinationPort[],
+    ...(associations === undefined
+      ? {}
+      : { associations: associations as readonly StackProjectAssociation[] }),
+  };
+}
+
+function published(hostPort: number, composeProject: string, composeService: string) {
+  return {
+    hostPort,
+    protocol: 'tcp' as const,
+    owner: `${composeProject}-${composeService}-1`,
+    state: 'published' as const,
+    composeProject,
+    composeService,
   };
 }
 
@@ -145,4 +161,119 @@ test('listas vazias aprovam sem inventar conflito', () => {
   assert.equal(result.ok, true);
   assert.deepEqual(result.requests, []);
   assert.deepEqual(result.blockers, []);
+});
+
+test('dispensa opt-in: publicação do próprio projeto e serviço deixa de bloquear', () => {
+  const result = compareStackPorts(
+    input(
+      [request('alpha', 'web', 8080, 'tcp')],
+      [published(8080, 'alpha', 'web')],
+      [{ stack: 'alpha', project: 'alpha' }],
+    ),
+  );
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.blockers, []);
+});
+
+test('terceiro e serviço diferente continuam bloqueando mesmo com associação', () => {
+  const otherProject = compareStackPorts(
+    input(
+      [request('alpha', 'web', 8080, 'tcp')],
+      [published(8080, 'beta', 'web')],
+      [{ stack: 'alpha', project: 'alpha' }],
+    ),
+  );
+  assert.equal(otherProject.ok, false);
+  assert.deepEqual(
+    otherProject.blockers.map((blocker) => blocker.code),
+    ['destination-conflict'],
+  );
+  assert.deepEqual(otherProject.blockers[0]?.occupants, [
+    { owner: 'beta-web-1', state: 'published' },
+  ]);
+
+  const otherService = compareStackPorts(
+    input(
+      [request('alpha', 'web', 8080, 'tcp')],
+      [published(8080, 'alpha', 'api')],
+      [{ stack: 'alpha', project: 'alpha' }],
+    ),
+  );
+  assert.equal(otherService.ok, false);
+
+  const occupiedSameIdentity = compareStackPorts(
+    input(
+      [request('alpha', 'web', 8080, 'tcp')],
+      [{ ...published(8080, 'alpha', 'web'), state: 'occupied' }],
+      [{ stack: 'alpha', project: 'alpha' }],
+    ),
+  );
+  assert.equal(occupiedSameIdentity.ok, false);
+});
+
+test('ocupante desconhecido ou com ssListener segue bloqueando', () => {
+  const unknown = compareStackPorts(
+    input(
+      [request('alpha', 'web', 8080, 'tcp')],
+      [{ hostPort: 8080, protocol: 'tcp', owner: 'vizinho', state: 'published' }],
+      [{ stack: 'alpha', project: 'alpha' }],
+    ),
+  );
+  assert.equal(unknown.ok, false);
+  assert.deepEqual(unknown.blockers.map((blocker) => blocker.code), ['destination-conflict']);
+
+  const withListener = compareStackPorts(
+    input(
+      [request('alpha', 'web', 8080, 'tcp')],
+      [{ ...published(8080, 'alpha', 'web'), ssListener: true }],
+      [{ stack: 'alpha', project: 'alpha' }],
+    ),
+  );
+  assert.equal(withListener.ok, false);
+  assert.deepEqual(withListener.blockers.map((blocker) => blocker.code), ['destination-conflict']);
+});
+
+test('sem associação a regra estrita permanece, mesmo com identidade semelhante', () => {
+  const result = compareStackPorts(
+    input([request('alpha', 'web', 8080, 'tcp')], [published(8080, 'alpha', 'web')]),
+  );
+
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.blockers.map((blocker) => blocker.code), ['destination-conflict']);
+});
+
+test('múltiplos ocupantes: dispensar um não ignora os demais', () => {
+  const result = compareStackPorts(
+    input(
+      [request('alpha', 'web', 8080, 'tcp')],
+      [
+        published(8080, 'alpha', 'web'),
+        { hostPort: 8080, protocol: 'tcp', owner: 'intruso', state: 'occupied' },
+      ],
+      [{ stack: 'alpha', project: 'alpha' }],
+    ),
+  );
+
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.blockers.map((blocker) => blocker.code), ['destination-conflict']);
+  assert.deepEqual(result.blockers[0]?.occupants, [
+    { owner: 'intruso', state: 'occupied' },
+  ]);
+});
+
+test('colisão no lote nunca é dispensada pela associação', () => {
+  const result = compareStackPorts(
+    input(
+      [request('alpha', 'web', 8080, 'tcp'), request('alpha', 'web', 8080, 'tcp')],
+      [published(8080, 'alpha', 'web')],
+      [{ stack: 'alpha', project: 'alpha' }],
+    ),
+  );
+
+  assert.equal(result.ok, false);
+  assert.deepEqual(
+    result.blockers.map((blocker) => blocker.code),
+    ['duplicate-publication'],
+  );
 });

@@ -17,6 +17,17 @@
  * Entrada malformada nunca é ignorada: cada pedido inválido vira bloqueio
  * explícito, e ocupações inválidas continuam sendo bloqueadas por
  * `checkStackPorts`.
+ *
+ * Associação de projeto é opt-in e puramente informada pelo chamador:
+ * `associations` liga o `stack` do manifesto ao projeto Compose do catálogo
+ * operacional, e o chamador já verificou essa equivalência. Sem a lista, a
+ * regra estrita permanece intacta. Com ela, uma ocupação só deixa de bloquear
+ * quando é publicada pelo Docker (`state: 'published'`), traz
+ * `composeProject`/`composeService` identificáveis, coincide com o projeto e o
+ * serviço de todos os pedidos daquela porta, e não tem `ssListener: true`
+ * (listener ainda não atribuído continua bloqueando até haver como distinguir
+ * proxy). A dispensa é por ocupante: qualquer outro ocupante diferente segue
+ * bloqueando, e a colisão dentro do lote nunca é dispensada.
  */
 
 import {
@@ -35,11 +46,25 @@ export type RequestedStackPort = {
   readonly protocol: PortProtocol;
 };
 
+/**
+ * Equivalência já verificada pelo chamador entre o `stack` do manifesto
+ * entrante e o projeto Compose do catálogo operacional.
+ */
+export type StackProjectAssociation = {
+  readonly stack: string;
+  readonly project: string;
+};
+
 export type StackComparePortsInput = {
   /** Pedidos normalizados; a origem precisa ser explícita em cada item. */
   readonly requests: readonly RequestedStackPort[];
   /** Ocupações normalizadas do destino, no formato `DestinationPort`. */
   readonly occupations: readonly DestinationPort[];
+  /**
+   * Opt-in: associação `stack` → projeto Compose já verificada pelo chamador.
+   * Ausente ou inválida mantém a regra estrita.
+   */
+  readonly associations?: readonly StackProjectAssociation[];
 };
 
 export type StackComparePortBlockerCode =
@@ -89,14 +114,16 @@ type RequestCollection = {
 export function compareStackPorts(input: StackComparePortsInput): StackComparePortsResult {
   const blockers: StackComparePortBlocker[] = [];
   const collection = collectRequests(input.requests, blockers);
+  const stackProjects = collectStackProjects(input.associations);
+  const occupations = filterOccupations(input.occupations, collection.requests, stackProjects);
 
   const ports = checkStackPorts({
     compose: { services: collection.services },
-    destination: input.occupations,
+    destination: occupations,
   });
 
   for (const blocker of ports.blockers) {
-    blockers.push(mapPortBlocker(blocker, collection.origins, input.occupations));
+    blockers.push(mapPortBlocker(blocker, collection.origins, occupations));
   }
 
   return {
@@ -216,6 +243,116 @@ function collectRequests(rawRequests: unknown, blockers: StackComparePortBlocker
   });
 
   return collection;
+}
+
+/**
+ * Lê a associação opt-in sem confiar na tipagem: qualquer entrada malformada,
+ * ou `stack` associado a dois projetos diferentes, desliga a dispensa para o
+ * que não for inequívoco. Nunca relaxa conflito para uma associação duvidosa.
+ */
+function collectStackProjects(raw: unknown): ReadonlyMap<string, string> {
+  const result = new Map<string, string>();
+  if (raw === undefined) return result;
+  if (!Array.isArray(raw)) return result;
+
+  const ambiguous = new Set<string>();
+  for (const item of raw) {
+    if (!isRecord(item)) return new Map();
+    const stack = item.stack;
+    const project = item.project;
+    if (
+      typeof stack !== 'string' ||
+      stack === '' ||
+      stack.trim() !== stack ||
+      typeof project !== 'string' ||
+      project === '' ||
+      project.trim() !== project
+    ) {
+      return new Map();
+    }
+
+    const existing = result.get(stack);
+    if (existing !== undefined && existing !== project) {
+      ambiguous.add(stack);
+      continue;
+    }
+    result.set(stack, project);
+  }
+
+  for (const stack of ambiguous) result.delete(stack);
+  return result;
+}
+
+/**
+ * Remove do destino somente ocupações dispensáveis. Entradas desconhecidas ou
+ * malformadas passam adiante intactas para que `checkStackPorts` continue
+ * bloqueando-as. Sem associação, devolve a lista original (regra estrita).
+ */
+function filterOccupations(
+  raw: unknown,
+  requests: readonly RequestedStackPort[],
+  stackProjects: ReadonlyMap<string, string>,
+): readonly DestinationPort[] {
+  if (!Array.isArray(raw) || stackProjects.size === 0) {
+    return raw as readonly DestinationPort[];
+  }
+
+  const requestsByPort = new Map<string, RequestedStackPort[]>();
+  for (const request of requests) {
+    const key = portIdentity(request.hostPort, request.protocol);
+    const list = requestsByPort.get(key);
+    if (list === undefined) requestsByPort.set(key, [request]);
+    else list.push(request);
+  }
+
+  return raw.filter(
+    (entry) => !isWaivableOccupation(entry, requestsByPort, stackProjects),
+  ) as readonly DestinationPort[];
+}
+
+/**
+ * Uma ocupação só é dispensável quando é inequivocamente a publicação do mesmo
+ * projeto e do mesmo serviço de todos os pedidos naquela `(porta, protocolo)`.
+ * `occupied`, ausência de identidade Compose, `ssListener: true` e qualquer
+ * ambiguidade mantêm o bloqueio.
+ */
+function isWaivableOccupation(
+  raw: unknown,
+  requestsByPort: ReadonlyMap<string, readonly RequestedStackPort[]>,
+  stackProjects: ReadonlyMap<string, string>,
+): boolean {
+  if (!isRecord(raw)) return false;
+  if (raw.state !== 'published') return false;
+  if (raw.ssListener === true) return false;
+
+  const hostPort = raw.hostPort;
+  const protocol = raw.protocol;
+  if (
+    typeof hostPort !== 'number' ||
+    !Number.isInteger(hostPort) ||
+    hostPort < 1 ||
+    hostPort > 65535 ||
+    (protocol !== 'tcp' && protocol !== 'udp')
+  ) {
+    return false;
+  }
+
+  const project = raw.composeProject;
+  const service = raw.composeService;
+  if (typeof project !== 'string' || project === '') return false;
+  if (typeof service !== 'string' || service === '') return false;
+
+  const requests = requestsByPort.get(portIdentity(hostPort, protocol));
+  if (requests === undefined || requests.length === 0) return false;
+
+  return requests.every(
+    (request) =>
+      request.service === service && stackProjects.get(request.stack) === project,
+  );
+}
+
+function portIdentity(hostPort: number, protocol: PortProtocol): string {
+  return `${hostPort}/${protocol}`;
 }
 
 function parseProtocol(value: unknown): PortProtocol | null {
