@@ -24,7 +24,9 @@
  * regra estrita permanece intacta. Com ela, uma ocupação só deixa de bloquear
  * quando é publicada pelo Docker (`state: 'published'`), traz
  * `composeProject`/`composeService` identificáveis, coincide com o projeto e o
- * serviço de todos os pedidos daquela porta, e não tem `ssListener: true`
+ * serviço de todos os pedidos daquela porta. Um listener do `ss` na mesma
+ * porta (docker-proxy) não invalida a identidade Docker comprovada; entradas
+ * sem identidade Compose continuam bloqueando.
  * (listener ainda não atribuído continua bloqueando até haver como distinguir
  * proxy). A dispensa é por ocupante: qualquer outro ocupante diferente segue
  * bloqueando, e a colisão dentro do lote nunca é dispensada.
@@ -313,7 +315,7 @@ function filterOccupations(
 /**
  * Uma ocupação só é dispensável quando é inequivocamente a publicação do mesmo
  * projeto e do mesmo serviço de todos os pedidos naquela `(porta, protocolo)`.
- * `occupied`, ausência de identidade Compose, `ssListener: true` e qualquer
+ * `occupied`, ausência de identidade Compose e qualquer
  * ambiguidade mantêm o bloqueio.
  */
 function isWaivableOccupation(
@@ -323,7 +325,6 @@ function isWaivableOccupation(
 ): boolean {
   if (!isRecord(raw)) return false;
   if (raw.state !== 'published') return false;
-  if (raw.ssListener === true) return false;
 
   const hostPort = raw.hostPort;
   const protocol = raw.protocol;

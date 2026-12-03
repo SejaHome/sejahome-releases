@@ -212,7 +212,7 @@ test('terceiro e serviço diferente continuam bloqueando mesmo com associação'
   assert.equal(occupiedSameIdentity.ok, false);
 });
 
-test('ocupante desconhecido ou com ssListener segue bloqueando', () => {
+test('ocupante sem identidade bloqueia; docker-proxy com identidade confirmada passa', () => {
   const unknown = compareStackPorts(
     input(
       [request('alpha', 'web', 8080, 'tcp')],
@@ -230,8 +230,7 @@ test('ocupante desconhecido ou com ssListener segue bloqueando', () => {
       [{ stack: 'alpha', project: 'alpha' }],
     ),
   );
-  assert.equal(withListener.ok, false);
-  assert.deepEqual(withListener.blockers.map((blocker) => blocker.code), ['destination-conflict']);
+  assert.equal(withListener.ok, true);
 });
 
 test('sem associação a regra estrita permanece, mesmo com identidade semelhante', () => {
