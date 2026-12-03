@@ -47,6 +47,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { parseCatalog } from './stack-target-catalog.mjs';
 import { join, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,12 +57,17 @@ import {
   existsSync,
   lstatSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 
 const COLLECT_TIMEOUT_MS = 120_000;
 const COLLECT_MAX_BYTES = 4 * 1024 * 1024;
+const BACKUP_TIMEOUT_MS = 300_000;
+const BACKUP_MAX_BYTES = 65_536;
+const BACKUP_BASE = '/usr/share/sejahome/tmp/ia';
+const BACKUP_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 class UsageError extends Error {
   constructor(message) {
@@ -103,6 +109,58 @@ function assertPrivateParent(path) {
     accessSync(path, fsConstants.W_OK);
   } catch {
     throw new UsageError('RELEASE_STACK_PARENT precisa ser gravável');
+  }
+}
+
+/**
+ * Valida o diretório de backup do `apply` de atualização. Precisa existir no
+ * destino, ser caminho absoluto real, privado do usuário atual, gravável e
+ * estar sob `tmp/ia/<data>/<sessão>`; nunca é criado nem derivado aqui.
+ *
+ * @param {string} path
+ */
+function assertBackupDir(path) {
+  let real;
+  let baseReal;
+  try {
+    real = realpathSync(path);
+    baseReal = realpathSync(BACKUP_BASE);
+  } catch {
+    throw new UsageError('RELEASE_STACK_BACKUP_DIR precisa existir no destino');
+  }
+  if (real === baseReal || !real.startsWith(`${baseReal}/`)) {
+    throw new UsageError(`RELEASE_STACK_BACKUP_DIR precisa ficar sob ${BACKUP_BASE}`);
+  }
+  const relative = real.slice(baseReal.length + 1).split('/');
+  if (
+    relative.length < 2 ||
+    !BACKUP_DATE_PATTERN.test(relative[0] ?? '') ||
+    relative.some((segment) => segment === '' || segment === '.' || segment === '..')
+  ) {
+    throw new UsageError(
+      'RELEASE_STACK_BACKUP_DIR precisa seguir tmp/ia/<data>/<sessão>',
+    );
+  }
+
+  let info;
+  try {
+    info = lstatSync(path);
+  } catch {
+    throw new UsageError('RELEASE_STACK_BACKUP_DIR não pôde ser inspecionado');
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new UsageError('RELEASE_STACK_BACKUP_DIR precisa ser diretório real, sem symlink');
+  }
+  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+    throw new UsageError('RELEASE_STACK_BACKUP_DIR precisa pertencer ao usuário atual');
+  }
+  if ((info.mode & 0o077) !== 0) {
+    throw new UsageError('RELEASE_STACK_BACKUP_DIR precisa ser privado (sem grupo/outros)');
+  }
+  try {
+    accessSync(path, fsConstants.W_OK | fsConstants.X_OK);
+  } catch {
+    throw new UsageError('RELEASE_STACK_BACKUP_DIR precisa ser gravável');
   }
 }
 
@@ -161,6 +219,7 @@ function readConfig(env) {
   const parent = env.RELEASE_STACK_PARENT ?? '';
   const assignedRaw = env.RELEASE_STACK_ASSIGNED_IDS ?? '';
   const receiptDir = env.RELEASE_STACK_RECEIPT_DIR ?? '';
+  const backupDir = env.RELEASE_STACK_BACKUP_DIR ?? '';
 
   if (mode === 'check') {
     if (catalog !== '') {
@@ -174,6 +233,9 @@ function readConfig(env) {
     }
     if (receiptDir !== '') {
       throw new UsageError('RELEASE_STACK_RECEIPT_DIR só é aceito em mode=apply');
+    }
+    if (backupDir !== '') {
+      throw new UsageError('RELEASE_STACK_BACKUP_DIR só é aceito em mode=apply');
     }
   } else {
     if (catalog === '') {
@@ -202,6 +264,15 @@ function readConfig(env) {
     if (receiptDir !== '' && !isAbsolute(receiptDir)) {
       throw new UsageError('RELEASE_STACK_RECEIPT_DIR precisa ser absoluto');
     }
+    if (backupDir !== '') {
+      if (!isAbsolute(backupDir)) {
+        throw new UsageError('RELEASE_STACK_BACKUP_DIR precisa ser absoluto');
+      }
+      if (workspace !== '' && (backupDir === workspace || backupDir.startsWith(`${workspace}/`))) {
+        throw new UsageError('RELEASE_STACK_BACKUP_DIR precisa ficar fora do workspace');
+      }
+      assertBackupDir(backupDir);
+    }
     if (assignedRaw === '') {
       throw new UsageError('RELEASE_STACK_ASSIGNED_IDS é obrigatório em mode=apply');
     }
@@ -218,6 +289,7 @@ function readConfig(env) {
     resultPath: env.RELEASE_RESULT,
     catalogPath: catalog,
     receiptDir: mode === 'apply' ? receiptDir : '',
+    backupDir: mode === 'apply' ? backupDir : '',
     assignedIds: mode === 'apply' ? parseAssignedIds(assignedRaw) : Object.freeze([]),
     compose:
       env.RELEASE_STACK_COMPOSE === undefined || env.RELEASE_STACK_COMPOSE === ''
@@ -263,6 +335,7 @@ async function loadApis() {
     renderStackTargets: render.renderStackTargets,
     renderStackTargetsWithPlan: render.renderStackTargetsWithPlan,
     applyStackTargets: apply.applyStackTargets,
+    stopStackTargets: apply.stopStackTargets,
     verifyStackTargets: verify.verifyStackTargets,
     planStackCatalogMerge: catalog.planStackCatalogMerge,
     writeStackCatalogAtomic: catalog.writeStackCatalogAtomic,
@@ -279,6 +352,122 @@ async function loadApis() {
 
 function enabledIds(stacks) {
   return stacks.stacks.filter((entry) => entry.enabled !== false).map((entry) => entry.id);
+}
+
+/**
+ * Associação validada entre um stack atribuído e a entrada habilitada do
+ * catálogo anterior. É a mesma prova usada pelo `check` de associação: só
+ * quando ela existe o apply é tratado como atualização de porta própria.
+ *
+ * @param {Readonly<{ stacks: readonly Readonly<{ id: string, project?: string, enabled?: boolean }>[] }>} stacks
+ * @param {string | null} catalogText
+ * @param {readonly string[]} assignedIds
+ */
+function validatedAssociations(stacks, catalogText, assignedIds) {
+  if (catalogText === null) return [];
+  const { entries } = parseCatalog(catalogText);
+  const assigned = new Set(assignedIds);
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  return stacks.stacks.flatMap(({ id, project = id, enabled }) => {
+    if (enabled === false || !assigned.has(id)) return [];
+    const entry = byId.get(id);
+    if (entry === undefined || !entry.enabled || entry.project !== project) return [];
+    return [{ stack: id, project, directory: dirname(entry.compose) }];
+  });
+}
+
+/**
+ * Executa o backup verificado do catálogo anterior e dos diretórios declarados
+ * dos alvos associados, com a parada por projeto feita pelo próprio helper.
+ * A saída bruta nunca é propagada.
+ *
+ * @param {ReturnType<typeof readConfig>} config
+ * @param {string} tree
+ * @param {readonly Readonly<{ project: string, directory: string }>[]} associations
+ */
+function runBackup(config, tree, associations) {
+  const script = fileURLToPath(new URL('./stack-backup-stack.sh', import.meta.url));
+  const args = [
+    script,
+    '--staging-root', tree,
+    '--catalog', config.catalogPath,
+    '--backup-dir', config.backupDir,
+    '--compose', config.compose,
+  ];
+  for (const association of associations) {
+    args.push('--stack', association.project, association.directory);
+  }
+
+  const result = spawnSync('bash', args, {
+    encoding: 'utf8',
+    timeout: BACKUP_TIMEOUT_MS,
+    maxBuffer: BACKUP_MAX_BYTES,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.error !== undefined) {
+    return { ok: false, message: 'backup local não executou' };
+  }
+  if (result.status !== 0) {
+    return { ok: false, message: `backup local falhou (código ${String(result.status)})` };
+  }
+
+  try {
+    return { ok: true, entries: verifyBackupEntries(config.backupDir, associations) };
+  } catch {
+    return { ok: false, message: 'backup local não pôde ser verificado' };
+  }
+}
+
+/**
+ * Confere que cada manifesto publicado aponta para um tar regular não symlink
+ * cujo sha256 recalculado coincide com o manifesto e o sidecar.
+ *
+ * @param {string} backupDir
+ * @param {readonly Readonly<{ project: string }>[]} associations
+ */
+function verifyBackupEntries(backupDir, associations) {
+  const entries = [];
+  for (const { project } of associations) {
+    const archive = join(backupDir, `${project}.tar`);
+    const sidecar = join(backupDir, `${project}.tar.sha256`);
+    const manifestPath = join(backupDir, `${project}.backup.json`);
+
+    const info = lstatSync(archive);
+    if (info.isSymbolicLink() || !info.isFile()) throw new Error();
+    const hash = createHash('sha256').update(readFileSync(archive)).digest('hex');
+
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    if (
+      manifest === null ||
+      typeof manifest !== 'object' ||
+      manifest.project !== project ||
+      manifest.archive !== `${project}.tar` ||
+      manifest.sha256 !== hash
+    ) {
+      throw new Error();
+    }
+    const sidecarText = readFileSync(sidecar, 'utf8').trim();
+    if (sidecarText !== `${hash}  ${project}.tar`) throw new Error();
+
+    entries.push(Object.freeze({ project, path: archive, sha256: hash }));
+  }
+  return Object.freeze(entries);
+}
+
+/**
+ * Forma pública do backup no resultado: diretório, primeiro caminho/hash e a
+ * lista completa por projeto.
+ *
+ * @param {string} backupDir
+ * @param {readonly Readonly<{ project: string, path: string, sha256: string }>[]} entries
+ */
+function backupResult(backupDir, entries) {
+  return {
+    dir: backupDir,
+    path: entries[0]?.path ?? null,
+    sha256: entries[0]?.sha256 ?? null,
+    entries: [...entries],
+  };
 }
 
 function refusedResult(config, stacks, refinements) {
