@@ -673,7 +673,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" check > "$RELEASE_RESULT.collection"
+          if ! bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" check > "$RELEASE_RESULT.collection"; then cat "$RELEASE_RESULT.collection" >&2 || true; exit 1; fi
 
       - name: Comparar portas e listar conflitos
         id: compare-ports
