@@ -446,9 +446,7 @@ export function planStackCatalogMerge(options) {
     outputLines.push(`    compose: ${entry.compose}`);
     if (env !== undefined) outputLines.push(`    env: ${env}`);
     if (projectLine !== undefined) outputLines.push(`    project: ${projectLine}`);
-    if (existing.explicitEnabled) {
-      outputLines.push(`    enabled: ${existing.enabled ? 'true' : 'false'}`);
-    }
+    outputLines.push(`    enabled: ${existing.enabled ? 'true' : 'false'}`);
     outputLines.push(...existing.trailer);
   }
 
@@ -460,6 +458,7 @@ export function planStackCatalogMerge(options) {
     if (entry.explicitProject && entry.project !== entry.id) {
       outputLines.push(`    project: ${entry.project}`);
     }
+    outputLines.push('    enabled: true');
   }
 
   let text = outputLines.join('\n');

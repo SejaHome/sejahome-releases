@@ -394,8 +394,24 @@ case "$phase" in
         console.error(/^verify-[a-z-]+$/.test(code) ? `${code}: ${error.message}` : code);
         process.exitCode = 1;
       }
-    ' -- "$stage" "$6" "${7:-}"
-    exit
+    ' -- "$stage" "$6" "${7:-}" || {
+    # Container recém-criado pode ainda estar iniciando: tenta por até ~60 s.
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      sleep 3
+      node --input-type=module -e '
+        import { verifyReceiptTargets } from "./scripts/stack-verify-receipt.mjs";
+        const [dir, digest, configRoot] = process.argv.slice(1);
+        try { await verifyReceiptTargets({dir, digest, ...(configRoot && {configRoot})}); }
+        catch (error) {
+          const code = error.code ?? "verify-failed";
+          console.error(/^verify-[a-z-]+$/.test(code) ? `${code}: ${error.message}` : code);
+          process.exitCode = 1;
+        }
+      ' -- "$stage" "$6" "${7:-}" && exit 0
+    done
+    exit 65
+  }
+  exit 0
     ;;
   catalog)
     set -- "$stage" "$6" "${10}" "${11}" "${7:-}"
@@ -413,8 +429,13 @@ result="$stage/$phase-result.json"
 status=0
 if [ "$phase" = apply ]; then
   export RELEASE_STACK_RECEIPT_DIR="$stage" RELEASE_STACK_PARENT="$9" \
-    RELEASE_STACK_CATALOG="${10}" RELEASE_STACK_ASSIGNED_IDS="${11}"
+    RELEASE_STACK_CATALOG="${10}" RELEASE_STACK_ASSIGNED_IDS="${11}" \
+    RELEASE_STACK_COMPOSE_DIR="${12}" RELEASE_STACK_BACKUP_DIR="${13}"
   unset RELEASE_STACK_COLLECT
+  if [ -n "${13:-}" ]; then
+    case "$13" in /usr/share/sejahome/tmp/ia/*) ;; *) exit 64 ;; esac
+    mkdir -p -- "$13" && chmod 700 -- "$13"
+  fi
 else
   export RELEASE_STACK_COLLECT=1
   export RELEASE_STACK_ASSOCIATION_CATALOG="${10}" RELEASE_STACK_ASSOCIATION_IDS="${11}"
@@ -452,8 +473,9 @@ elif [[ "$step" =~ ^(check|apply|verify|catalog)$ ]]; then
   fi
   if [ "$step" = apply ]; then
     [[ ${RELEASE_STACK_PARENT:-} == /* ]] || usage_error 'apply exige pai persistente absoluto'
+    [[ ${RELEASE_STACK_COMPOSE_DIR:-} == /* ]] || usage_error 'apply exige compose-dir absoluto'
   fi
-  remote_command="sh -c $(quote_single "$check_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$STAGE_EXEC_TOKEN") $(quote_single "$RELEASE_REMOTE_RUNTIME") $(quote_single "$RELEASE_VERSION") $(quote_single "$RELEASE_DIGEST") $(quote_single "${RELEASE_STACK_CONFIG_ROOT:-}") $(quote_single "$step") $(quote_single "${RELEASE_STACK_PARENT:-}") $(quote_single "${RELEASE_STACK_CATALOG:-}") $(quote_single "${RELEASE_STACK_ASSIGNED_IDS:-}")"
+  remote_command="sh -c $(quote_single "$check_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$STAGE_EXEC_TOKEN") $(quote_single "$RELEASE_REMOTE_RUNTIME") $(quote_single "$RELEASE_VERSION") $(quote_single "$RELEASE_DIGEST") $(quote_single "${RELEASE_STACK_CONFIG_ROOT:-}") $(quote_single "$step") $(quote_single "${RELEASE_STACK_PARENT:-}") $(quote_single "${RELEASE_STACK_CATALOG:-}") $(quote_single "${RELEASE_STACK_ASSIGNED_IDS:-}") $(quote_single "${RELEASE_STACK_COMPOSE_DIR:-}") $(quote_single "${RELEASE_STACK_BACKUP_DIR:-}")"
 else
   remote_command="sh -c $(quote_single "$cleanup_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$payload_arg")"
 fi

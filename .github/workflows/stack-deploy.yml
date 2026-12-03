@@ -102,6 +102,16 @@ on:
         required: false
         type: string
         default: ''
+      compose-dir:
+        description: Diretório operacional onde o Compose verificado é publicado; referenciado pelo catálogo.
+        required: false
+        type: string
+        default: ''
+      backup-dir:
+        description: Diretório de backup privado sob tmp/ia para atualizações de stack existente.
+        required: false
+        type: string
+        default: ''
       parent:
         description: Diretório pai absoluto e privado da extração persistente. Só em apply.
         required: false
@@ -722,6 +732,8 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_DIGEST: ${{ inputs.expected-digest }}
           RELEASE_STACK_CONFIG_ROOT: ${{ inputs.config-root }}
+          RELEASE_STACK_COMPOSE_DIR: ${{ inputs.compose-dir }}
+          RELEASE_STACK_BACKUP_DIR: ${{ inputs.backup-dir }}
           RELEASE_STACK_PARENT: ${{ inputs.parent }}
           RELEASE_STACK_CATALOG: ${{ inputs.catalog }}
           RELEASE_STACK_ASSIGNED_IDS: ${{ inputs.assigned-ids }}

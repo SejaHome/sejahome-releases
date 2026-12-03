@@ -149,22 +149,9 @@ export async function verifyStackTargets(options) {
       continue;
     }
 
-    // Containers recém-criados podem ainda estar iniciando; aguarda até 120 s
-    // por um estado saudável antes de considerar a verificação falha.
-    const deadline = Date.now() + 120_000;
-    for (;;) {
-      const raw = await runComposePs(target, { timeoutMs: timeout, maxOutputBytes: maxBytes });
-      const observed = parsePsOutput(raw, target.id);
-      try {
-        verifyObserved(target, expected, observed);
-        break;
-      } catch (error) {
-        const retryable = error !== null && typeof error === 'object' &&
-          ['verify-health-blocked', 'verify-service-missing', 'verify-state-unexpected'].includes(error.code);
-        if (!retryable || Date.now() >= deadline) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 3000));
-      }
-    }
+    const raw = await runComposePs(target, { timeoutMs: timeout, maxOutputBytes: maxBytes });
+    const observed = parsePsOutput(raw, target.id);
+    verifyObserved(target, expected, observed);
 
     verifiedStacks.push(
       Object.freeze({ id: target.id, services: Object.freeze(expected.slice()) }),

@@ -53,6 +53,7 @@ import { join, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   accessSync,
+  copyFileSync,
   constants as fsConstants,
   existsSync,
   lstatSync,
@@ -220,6 +221,7 @@ function readConfig(env) {
   const assignedRaw = env.RELEASE_STACK_ASSIGNED_IDS ?? '';
   const receiptDir = env.RELEASE_STACK_RECEIPT_DIR ?? '';
   const backupDir = env.RELEASE_STACK_BACKUP_DIR ?? '';
+  const composeDir = env.RELEASE_STACK_COMPOSE_DIR ?? '';
 
   if (mode === 'check') {
     if (catalog !== '') {
@@ -290,6 +292,7 @@ function readConfig(env) {
     catalogPath: catalog,
     receiptDir: mode === 'apply' ? receiptDir : '',
     backupDir: mode === 'apply' ? backupDir : '',
+    composeDir: mode === 'apply' ? composeDir : '',
     assignedIds: mode === 'apply' ? parseAssignedIds(assignedRaw) : Object.freeze([]),
     compose:
       env.RELEASE_STACK_COMPOSE === undefined || env.RELEASE_STACK_COMPOSE === ''
@@ -616,7 +619,7 @@ function readCatalogText(path) {
  * @param {string} tree
  * @param {readonly string[]} ids
  */
-function buildCatalogEntries(stacks, tree, ids, plan) {
+function buildCatalogEntries(stacks, tree, ids, plan, composeDir) {
   const byId = new Map(stacks.stacks.map((entry) => [entry.id, entry]));
   const entries = [];
   for (const id of ids) {
@@ -624,7 +627,7 @@ function buildCatalogEntries(stacks, tree, ids, plan) {
     if (entry === undefined) continue;
     entries.push({
       id,
-      compose: join(tree, entry.compose),
+      compose: composeDir === '' ? join(tree, entry.compose) : join(composeDir, `${id}.yaml`),
       ...(entry.env === undefined ? {} : {
         env: plan.stacks.find((target) => target.id === entry.id).argv.at(-1),
       }),
@@ -872,11 +875,28 @@ async function main(env) {
       if (!previous.ok) {
         return refusePreUp('catalog-read-failed', 'não foi possível ler o catálogo anterior');
       }
+      const associations = validatedAssociations(stacks, previous.text, config.assignedIds);
+      if (associations.length > 0) {
+        if (config.composeDir === '') {
+          return refusePreUp('compose-dir-required', 'atualização exige compose-dir operacional');
+        }
+        if (config.backupDir === '') {
+          return refusePreUp('backup-dir-required', 'atualização exige backup-dir antes de parar serviços');
+        }
+        const volumesRoot = join(dirname(config.composeDir), 'volumes');
+        const backup = runBackup(
+          config,
+          tree,
+          associations.map(({ project }) => ({ project, directory: volumesRoot })),
+        );
+        if (!backup.ok) return refusePreUp('backup-failed', backup.message);
+      }
+
       let catalogPlan;
       try {
         catalogPlan = api.planStackCatalogMerge({
           catalogText: previous.text,
-          entries: buildCatalogEntries(stacks, tree, enabledIds(stacks), renderedPlan),
+          entries: buildCatalogEntries(stacks, tree, enabledIds(stacks), renderedPlan, config.composeDir),
           assignedIds: config.assignedIds,
         });
       } catch (error) {
@@ -986,6 +1006,19 @@ async function main(env) {
           });
         } catch (error) {
           return incompleteApply(config, stacks, 'verify-failed', error);
+        }
+      }
+
+      // 6.5) Publica o Compose verificado no diretório operacional declarado.
+      if (config.composeDir !== '') {
+        try {
+          for (const id of enabledIds(stacks)) {
+            const entry = stacks.stacks.find((item) => item.id === id);
+            copyFileSync(join(tree, entry.compose), join(config.composeDir, `${id}.yaml`));
+          }
+        } catch {
+          return incompleteApply(config, stacks, 'compose-copy-failed',
+            { code: 'compose-copy-failed', message: 'falha ao publicar Compose operacional' });
         }
       }
 
