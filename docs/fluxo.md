@@ -6,6 +6,10 @@ O produto mantém `distribution.yaml` na raiz e workflows chamadores mínimos. A
 
 Para outro produto standard, o chamador fixa uma revisão estável aprovada de `SejaHome/sejahome-releases` (tag ou SHA) e executa a CLI sobre o checkout do produto. Alterações em `dev` do motor não alcançam consumidores fixados. O `distribution.yaml` do produto é o contexto passado como argumento de `product validate` e `--repo` aponta para o checkout do produto.
 
+## Versionamento e histórico
+
+Todo produto standard possui versionamento e histórico oficial, inclusive os que não distribuem artefatos. A ausência de artefatos não elimina a criação de candidate e final: o conjunto de artefatos pode ser vazio, mas as revisões, a autorização e a promoção continuam registradas no histórico.
+
 ## Modalidades
 
 - `standard`: fluxo oficial do Releases. É o foco atual.

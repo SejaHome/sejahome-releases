@@ -8,7 +8,7 @@
 # Responsabilidades e limites
 
 - Fornece o contrato declarativo (`distribution.yaml`), a CLI, as bibliotecas de versão/histórico/promoção e a lógica compartilhada dos fluxos.
-- A CLI lê e valida arquivos; efeitos externos pertencem aos workflows e adaptadores autorizados. Não executa deploy, SSH ou Docker por conta própria.
+- A camada compartilhada concentra contrato, versionamento, histórico, promoção e a coordenação determinística do fluxo; workflows e adaptadores autorizados executam as operações externas correspondentes. A separação entre lógica, orquestração e efeitos é definida pelo contrato, sem restringir antecipadamente onde cada operação será implementada.
 - Produtos declaram identidade/categoria no `AGENTS.md` local e distribuição em `distribution.yaml`; destinos são resolvidos pelo inventário, sem IP, caminho absoluto ou credencial no manifesto.
 - `standard` usa o fluxo oficial; `override` está reservado e não implementado. Não crie motor de composição, plugin ou parâmetro individual sem necessidade aprovada.
 - Não dependa de shctl ou da 8010; mecanismos temporários de consumo usam apenas recursos nativos de MinIO/Registry quando autorizados.
