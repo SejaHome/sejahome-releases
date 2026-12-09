@@ -41,6 +41,12 @@ function rcManifest(): RawManifest {
   return manifest;
 }
 
+test('manifesto aceita RC canônico com dois dígitos sem alterar seu identificador', () => {
+  const manifest = rcManifest();
+  manifest.version = '2026.11.04-rc08';
+  assert.equal(validateManifest(manifest).version, manifest.version);
+});
+
 function candidateFrom(rc: RawManifest): RawManifest {
   const candidate = structuredClone(rc);
   candidate.state = 'candidate';

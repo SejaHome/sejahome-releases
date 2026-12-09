@@ -48,6 +48,38 @@ export class StateTransitionError extends Error {
 
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
+const CANDIDATE_PATTERN = /^(\d{4}\.(?:0[1-9]|1[0-2])\.(?:0[1-9]|[1-9]\d))-rc(?:0[1-9]|[1-9]\d)$/;
+
+/**
+ * Valida o conteúdo já associado à autorização. A origem e autenticidade da
+ * autorização são responsabilidade do chamador; esta função não as concede.
+ */
+export function validateStablePromotion(
+  authorized: StateRecord,
+  requested: StateRecord,
+  now: Date,
+): void {
+  const from = parseStateRecord(authorized, 'candidate autorizado');
+  const to = parseStateRecord(requested, 'stable solicitado');
+  if (from.state !== 'CANDIDATE' || to.state !== 'PRODUCTION_PREPARED') {
+    throw new StateTransitionError('Promoção exige candidate homologado e destino preparado');
+  }
+  const base = CANDIDATE_PATTERN.exec(from.version)?.[1];
+  if (!base || to.version !== base) {
+    throw new StateTransitionError('Stable deve conservar exatamente a base do candidate canônico');
+  }
+  if (!Number.isFinite(now.getTime())) {
+    throw new StateTransitionError('Data de promoção inválida');
+  }
+  const parts = new Intl.DateTimeFormat('en', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit',
+  }).formatToParts(now);
+  const month = `${parts.find((p) => p.type === 'year')?.value}.${parts.find((p) => p.type === 'month')?.value}`;
+  if (base.slice(0, 7) !== month) {
+    throw new StateTransitionError('Candidate fora do mês elegível para promoção');
+  }
+  assertIdentity(from, { ...to, version: from.version });
+}
 
 export function isReleaseState(value: string): value is ReleaseState {
   return (RELEASE_STATES as readonly string[]).includes(value);

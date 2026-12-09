@@ -8,6 +8,7 @@ import {
   nextState,
   parseStateRecord,
   validateTransition,
+  validateStablePromotion,
   type ReleaseState,
   type StateRecord,
 } from '../src/state-machine.js';
@@ -25,6 +26,29 @@ function record(state: ReleaseState, overrides: Partial<StateRecord> = {}): Stat
     ...overrides,
   };
 }
+
+test('promoção local valida o conjunto exato e o mês civil sem alterar os registros', () => {
+  const candidate = record('CANDIDATE', {
+    version: '2026.11.04-rc08',
+    artifacts: [
+      { name: 'bundle', digest: DIGEST },
+      { name: 'oci', digest: `sha256:${'c'.repeat(64)}` },
+    ],
+  });
+  const stable = record('PRODUCTION_PREPARED', {
+    version: '2026.11.04', artifacts: [...candidate.artifacts].reverse(),
+  });
+  const now = new Date('2026-12-01T02:59:59Z');
+  validateStablePromotion(candidate, stable, now);
+  validateStablePromotion(candidate, stable, now);
+  assert.throws(() => validateStablePromotion(candidate, stable, new Date('2026-12-01T03:00:00Z')), /mês elegível/);
+  for (const state of ['DRAFT', 'QA_DEPLOYED'] as const) {
+    assert.throws(() => validateStablePromotion({ ...candidate, state }, stable, now), /homologado/);
+  }
+  assert.throws(() => validateStablePromotion(candidate, { ...stable, commit: 'c'.repeat(40) }, now), /Commit mudou/);
+  assert.throws(() => validateStablePromotion(candidate, { ...stable, artifacts: [{ name: 'bundle', digest: DIGEST }] }, now), /Digest/);
+  assert.throws(() => validateStablePromotion(candidate, { ...stable, version: '2026.11.05' }, now), /base/);
+});
 
 test('aceita a cadeia completa de estados', () => {
   for (let index = 0; index < RELEASE_STATES.length - 1; index += 1) {

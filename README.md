@@ -16,27 +16,40 @@ Sem portal, daemon, API ou banco. Estado inicial é arquivo versionado.
 
 ## Versionamento
 
-Três formatos são aceitos e o legado e o novo são equivalentes:
+A leitura aceita os formatos históricos e a emissão é sempre estrita:
 
 ```text
-legado: 2026.11.01~rc1
-novo:   2026.11.01-rc.1
-final:  2026.11.01
+legado:        2026.11.01~rc1
+tag OCI legada:2026.11.01-rc1
+moderno:       2026.11.01-rc.1
+estrito:       2026.11.01-rc01  (candidate publicável)
+final:         2026.11.01
 ```
 
-`YYYY.MM.NN` usa `NN` como sequência do mês, nunca dia. RC começa em 1. O final
-ordena depois de todas as RCs da mesma linha. Tag OCI troca somente `~` por `-`
-no legado; o novo permanece igual. `candidate` e `stable` são estados, não
-sufixos.
+`YYYY.MM.NN` usa `NN` como sequência do mês, nunca dia. Sequência e RC vão de
+`01` a `99`; acima disso a alocação para e informa. O candidate usa
+`-rcXX` com dois dígitos, por isso a ordenação é numérica. O final ordena depois
+de todas as RCs da mesma linha. Tag OCI troca somente `~` por `-` no legado;
+estrito, moderno e final permanecem iguais. `candidate` e `stable` são estados,
+não sufixos.
+
+Leituras legadas, inclusive RC acima de `99`, são preservadas sem renomear a
+chave publicada; `.4`, `.build` e RC fora de `01..99` não são convertidos em
+identificador publicável. Um `Date` é lido no calendário `America/Sao_Paulo`.
+`isCandidateExpired` compara a linha da versão com a data de referência para
+bloquear candidate vencido na virada do mês.
 
 ```ts
 import { nextVersion, ociTag } from '@sejahome/releases';
 
-nextVersion({ latest: '2026.11.03', date: '2026-11-25' }); // 2026.11.04~rc1
-nextVersion({ latest: '2026.11.04~rc1', date: '2026-11-25' }); // 2026.11.04~rc2
-nextVersion({ latest: '2026.11.04~rc2', date: '2026-12-15' }); // 2026.12.01~rc1
+nextVersion({ latest: '2026.11.03', date: '2026-11-25' }); // 2026.11.04-rc01
+nextVersion({ latest: '2026.11.04-rc01', date: '2026-11-25' }); // 2026.11.04-rc02
+nextVersion({ latest: '2026.11.04-rc02', date: '2026-12-15' }); // 2026.12.01-rc01
 ociTag('2026.11.04~rc2'); // 2026.11.04-rc2
 ```
+
+`src/version.ts` também expõe a função pura `isCandidateExpired` para recusar
+candidate vencido sem consultar o relógio.
 
 ## Manifesto
 
