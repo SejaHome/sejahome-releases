@@ -8,6 +8,7 @@
   "required": ["schema"],
   "properties": {
     "schema": { "const": 1 },
+    "mode": { "enum": ["standard", "override"], "default": "standard" },
     "images": {
       "type": "array",
       "items": {

@@ -1,5 +1,5 @@
 /**
- * Contrato declarativo de produto (`release.yaml`).
+ * Contrato declarativo de produto (`distribution.yaml`).
  *
  * A identidade e a categoria vêm do AGENTS.md local. O manifesto declara
  * apenas o que é distribuído, instalado e verificado; nenhum valor de segredo,
@@ -49,6 +49,7 @@ export type ProductUpstream = {
 
 export type ProductManifest = {
   readonly schema: 1;
+  readonly mode?: 'standard' | 'override';
   readonly images?: readonly ProductImage[];
   readonly files?: readonly ProductFile[];
   readonly install?: Readonly<Partial<Record<'dev' | 'qa' | 'prod', ProductInstallTarget>>>;
@@ -149,12 +150,15 @@ function checkRepoPath(repoDir: string, relative: string, field: string, issues:
 }
 
 export function validateProductManifest(raw: unknown, options: ProductValidationOptions = {}): ProductManifest {
-  const label = options.label ?? 'release.yaml';
+  const label = options.label ?? 'distribution.yaml';
   const issues: string[] = [];
   if (!validateSchema(raw)) {
     throw new ProductContractError(label, formatErrors(validateSchema.errors));
   }
   const manifest = raw as ProductManifest;
+  if (manifest.mode === 'override') {
+    throw new ProductContractError(label, ['modalidade override reservada e não implementada; use standard']);
+  }
   const repoDir = options.repoDir === undefined ? undefined : resolve(options.repoDir);
   if (repoDir !== undefined) readIdentity(repoDir);
 

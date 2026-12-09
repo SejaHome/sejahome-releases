@@ -1,0 +1,12 @@
+# Contrato de distribuição do sejahome-releases.
+# Este produto não declara artefatos distribuíveis
+# nem destinos de instalação neste manifesto.
+
+# Versão do formato deste contrato.
+# Valores suportados: 1.
+schema: 1
+
+# Modalidade de publicação do produto.
+# standard: utiliza o fluxo oficial do Releases.
+# override: reserva para fluxo personalizado do produto (não implementado).
+mode: standard

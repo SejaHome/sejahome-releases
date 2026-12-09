@@ -20,7 +20,7 @@ function repo(category: string, manifest: unknown, files: Record<string, string>
   const dir = mkdtempSync(join(tmpdir(), 'product-fixture-'));
   cleanups.push(dir);
   writeFileSync(join(dir, 'AGENTS.md'), `# Identidade\n\n- Repositório: fixture\n- Categoria: ${category}\n`);
-  writeFileSync(join(dir, 'release.yaml'), stringify(manifest));
+  writeFileSync(join(dir, 'distribution.yaml'), stringify(manifest));
   for (const [path, content] of Object.entries(files)) {
     const full = join(dir, path);
     mkdirSync(join(full, '..'), { recursive: true });
@@ -32,6 +32,7 @@ function repo(category: string, manifest: unknown, files: Record<string, string>
 test('aceita as quatro categorias oficiais com contratos proporcionais', () => {
   const service = repo('service', {
     schema: 1,
+    mode: 'standard',
     images: [{ name: 'app' }],
     files: [
       { source: 'config/compose.yaml', target: 'config/compose.yaml' },
@@ -49,7 +50,7 @@ test('aceita as quatro categorias oficiais com contratos proporcionais', () => {
     'config/.env.example': 'APP_TOKEN=\n',
   });
   assert.equal(readIdentity(service).category, 'service');
-  assert.equal(loadProductManifest(join(service, 'release.yaml'), { repoDir: service }).schema, 1);
+  assert.equal(loadProductManifest(join(service, 'distribution.yaml'), { repoDir: service }).schema, 1);
 
   for (const category of ['tool', 'package', 'repository']) {
     const dir = repo(category, { schema: 1 });
@@ -139,6 +140,16 @@ test('upstream exige HTTPS, sha256 e nome único', () => {
     { repoDir: dir }), /https/);
   assert.throws(() => validateProductManifest({ schema: 1, upstream: [item, item] },
     { repoDir: dir }), /duplicado/);
+});
+
+test('standard é o padrão e override é recusado sem execução silenciosa', () => {
+  const dir = repo('tool', { schema: 1 });
+  validateProductManifest({ schema: 1, mode: 'standard' }, { repoDir: dir });
+  validateProductManifest({ schema: 1 }, { repoDir: dir });
+  assert.throws(() => validateProductManifest({ schema: 1, mode: 'override' }, { repoDir: dir }),
+    /override reservada/);
+  assert.throws(() => validateProductManifest({ schema: 1, mode: 'outro' }, { repoDir: dir }),
+    ProductContractError);
 });
 
 test('identidade e schema estritos', () => {

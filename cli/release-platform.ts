@@ -31,7 +31,7 @@ Uso:
 Comandos:
   version next            Calcula a próxima RC.
   manifest validate       Valida um manifesto de release.
-  product validate        Valida release.yaml e a identidade do repositório.
+  product validate        Valida distribution.yaml e a identidade do repositório.
   notes build             Gera notas, changelog, checklist e índice público.
   state validate-transition  Valida transição entre registros de estado.
   artifact verify         Confere o manifesto e digests de um bundle local.
@@ -64,7 +64,7 @@ Exemplo:
   release-platform manifest validate fixtures/release.example.yaml
 `;
 
-const PRODUCT_HELP = `Uso: release-platform product validate <release.yaml> [--repo <dir>]
+const PRODUCT_HELP = `Uso: release-platform product validate <distribution.yaml> [--repo <dir>]
 
 Valida o contrato declarativo e a categoria do AGENTS.md local.
 
@@ -73,7 +73,7 @@ Opções:
   --help         Mostra esta ajuda.
 
 Exemplo:
-  release-platform product validate release.yaml --repo .
+  release-platform product validate distribution.yaml --repo .
 `;
 
 const NOTES_HELP = `Uso: release-platform notes build --fragments <dir> --out <dir> [opções]
@@ -271,7 +271,7 @@ function manifestValidate(args: readonly string[]): number {
 function productValidate(args: readonly string[]): number {
   const { values, positionals } = parse(args);
   const file = positionals[0];
-  if (file === undefined) throw new UsageError('product validate exige o caminho do release.yaml');
+  if (file === undefined) throw new UsageError('product validate exige o caminho do distribution.yaml');
   if (positionals.length > 1) throw new UsageError('product validate aceita apenas um arquivo');
   const repoDir = values.repo ?? process.cwd();
   const manifest = loadProductManifest(file, { repoDir });

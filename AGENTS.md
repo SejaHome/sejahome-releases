@@ -3,34 +3,19 @@
 - Repositório: sejahome-releases
 - Prefixo de projetos: RELEASES
 - Categoria: tool
-- Finalidade: camada genérica de release e orquestração de publicação dos produtos SejaHome.
+- Finalidade: camada genérica de contrato, versionamento, histórico e orquestração de publicação dos produtos SejaHome.
 
-# AGENTS.md — sejahome-releases
+# Responsabilidades e limites
 
-## Projeto
+- Fornece o contrato declarativo (`distribution.yaml`), a CLI, as bibliotecas de versão/histórico/promoção e a lógica compartilhada dos fluxos.
+- A CLI lê e valida arquivos; efeitos externos pertencem aos workflows e adaptadores autorizados. Não executa deploy, SSH ou Docker por conta própria.
+- Produtos declaram identidade/categoria no `AGENTS.md` local e distribuição em `distribution.yaml`; destinos são resolvidos pelo inventário, sem IP, caminho absoluto ou credencial no manifesto.
+- `standard` usa o fluxo oficial; `override` está reservado e não implementado. Não crie motor de composição, plugin ou parâmetro individual sem necessidade aprovada.
+- Não dependa de shctl ou da 8010; mecanismos temporários de consumo usam apenas recursos nativos de MinIO/Registry quando autorizados.
+- Preserve consumidores existentes até que a substituição esteja autorizada e operacionalmente segura.
 
-Camada genérica de release da SejaHome. Raiz:
-`/usr/share/sejahome/repos/engineering/sejahome-releases`.
+# Técnico
 
-## Regras
-
-- Trabalhe na `dev`, sem branch nova, clone ou worktree. `qa` e `main` só por PR.
-- Commit e push na mesma tarefa. Antes de editar, confira `git branch --show-current`
-  e `git status -sb`.
-- Não altere repositórios de produto por conta desta camada.
-- Nenhum segredo, `.env`, credencial, dado de cliente ou log bruto em arquivo,
-  teste, fixture ou evidência.
-- TypeScript estrito, sem `any` injustificado.
-- Esta camada não executa deploy, Docker, SSH, host ou banco. A CLI lê arquivos e
-  responde; workflows cuidam de efeitos.
-- Não adicione a responsabilidade de release ao `shctl`.
-- Fora de escopo: portal, daemon, API, banco, fila, framework de plugins,
-  blue-green, canary, rollback automático, HA.
-
-## Verificação
-
-```bash
-pnpm lint
-pnpm test
-pnpm build
-```
+- TypeScript estrito, sem `any` injustificado; Node 22, ESM e dependências existentes (`ajv`, `yaml`).
+- Não versione segredos, credenciais ou `.env` reais; exemplos declarativos são permitidos.
+- Verificação: `pnpm lint`, `pnpm test`, `pnpm build` e `pnpm exec tsx cli/release-platform.ts product validate distribution.yaml --repo .`.

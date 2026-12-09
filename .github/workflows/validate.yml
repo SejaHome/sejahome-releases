@@ -28,4 +28,4 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - name: Validar contrato do próprio produto
-        run: pnpm exec tsx cli/release-platform.ts product validate release.yaml --repo .
+        run: pnpm exec tsx cli/release-platform.ts product validate distribution.yaml --repo .
