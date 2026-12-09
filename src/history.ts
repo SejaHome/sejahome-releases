@@ -29,6 +29,11 @@ export type HistoryArtifact = {
   readonly digest: string;
 };
 
+export type HistoryAuthorization = {
+  readonly reference: string;
+  readonly candidateDigest: string;
+};
+
 export type HistoryEvent = {
   readonly schema: typeof HISTORY_SCHEMA;
   readonly product: string;
@@ -40,6 +45,7 @@ export type HistoryEvent = {
   readonly sourceCommit: string;
   readonly artifacts: readonly HistoryArtifact[];
   readonly at: string;
+  readonly authorization?: HistoryAuthorization;
 };
 
 export type HistoryHead = {
@@ -132,6 +138,11 @@ function assertEvent(event: HistoryEvent, label: string): void {
   if (!COMMIT.test(event.sourceCommit)) throw new HistoryIntegrityError(`${label}: sourceCommit inválido`);
   if (!TIMESTAMP.test(event.at)) throw new HistoryIntegrityError(`${label}: at inválido`);
   if (!Array.isArray(event.artifacts)) throw new HistoryIntegrityError(`${label}: artifacts inválido`);
+  if (event.authorization !== undefined) {
+    if (!event.authorization.reference.trim() || !DIGEST.test(event.authorization.candidateDigest)) {
+      throw new HistoryIntegrityError(`${label}: authorization inválida`);
+    }
+  }
   const names = new Set<string>();
   for (const artifact of event.artifacts) {
     if (!artifact.kind || !artifact.name || !DIGEST.test(artifact.digest)) {
@@ -188,6 +199,7 @@ export type CommitInput = {
   readonly version: string;
   readonly sourceCommit: string;
   readonly artifacts: readonly HistoryArtifact[];
+  readonly authorization?: HistoryAuthorization;
 };
 
 export type CommitResult = {
@@ -248,6 +260,7 @@ export class HistoryStore {
       sourceCommit: input.sourceCommit,
       artifacts: [...input.artifacts].sort(compareArtifacts),
       at: timestamp(this.now()),
+      ...(input.authorization ? { authorization: input.authorization } : {}),
     };
     assertEvent(event, 'novo registro');
     const digest = digestOf(event);
@@ -286,7 +299,8 @@ export class HistoryStore {
     const event = await this.readRecord(current.head.record);
     if (event.operationId !== input.operationId || event.kind !== input.kind
       || event.version !== input.version || event.sourceCommit !== input.sourceCommit
-      || canonical(event.artifacts) !== canonical([...input.artifacts].sort(compareArtifacts))) {
+      || canonical(event.artifacts) !== canonical([...input.artifacts].sort(compareArtifacts))
+      || canonical(event.authorization ?? null) !== canonical(input.authorization ?? null)) {
       throw new HistoryConflictError('revisão já usada por outra operação', current.head);
     }
     return { record: { digest: current.head.record, event }, head: current.head,

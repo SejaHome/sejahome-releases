@@ -121,3 +121,10 @@ export {
   type ProductUpstream,
   type ProductValidationOptions,
 } from './product.js';
+
+export {
+  ReleaseFlow,
+  ReleaseFlowError,
+  type CandidateInput,
+  type PromotionInput,
+} from './release-flow.js';
