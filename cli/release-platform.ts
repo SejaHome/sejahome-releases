@@ -6,17 +6,32 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { parse as parseYaml } from 'yaml';
 
+import {
+  parseCandidatePlan,
+  parsePromotionPlan,
+  recordCandidate,
+  recordPromotion,
+  type CandidatePlan,
+  type PublishedArtifactVerifier,
+  type PromotionPlan,
+} from '../src/flow-callers.js';
+import { HistoryStore, type ConditionalStore } from '../src/history.js';
+import type { PromotionAuthorization } from '../src/promotion.js';
+import { loadProductManifest, readIdentity } from '../src/product.js';
+import { ReleaseFlow } from '../src/release-flow.js';
 import {
   loadFragments,
   buildReleaseNotes,
   writeReleaseNotes,
 } from '../src/release-notes.js';
 import { loadManifestFile, verifyArtifacts } from '../src/manifest.js';
-import { loadProductManifest, readIdentity } from '../src/product.js';
+import { S3ConditionalStore, type S3ConditionalConfig } from '../src/s3-store.js';
 import {
   parseStateRecord,
   validateTransition,
@@ -35,6 +50,8 @@ Comandos:
   notes build             Gera notas, changelog, checklist e índice público.
   state validate-transition  Valida transição entre registros de estado.
   artifact verify         Confere o manifesto e digests de um bundle local.
+  flow candidate          Verifica o bundle e registra o candidate (QA).
+  flow promote            Registra a promoção a partir de autorização externa (MAIN).
 
 Cada subcomando aceita --help. A CLI não executa efeito externo.
 `;
@@ -129,6 +146,42 @@ Exemplo:
   release-platform artifact verify --manifest fixtures/release.example.yaml --bundle ./bundle
 `;
 
+const FLOW_CANDIDATE_HELP = `Uso: release-platform flow candidate --plan <arquivo> [opções]
+
+Lê o plano candidate, confere o produto contra distribution.yaml e AGENTS.md,
+verifica os artefatos e registra o candidate no histórico autorizado.
+
+Artefato com file é conferido pelo bundle local. Artefato já publicado sem
+verificador autorizado é recusado. A CLI não lê ambiente, credenciais, rede,
+workflow nem aprovação do checkout; o transporte precisa ser injetado pelo
+chamador autorizado, caso contrário falha fechada.
+
+Opções:
+  --plan <arquivo>   Plano candidate YAML/JSON. Obrigatório.
+  --repo <dir>       Checkout do produto. Padrão: diretório atual.
+  --bundle <dir>     Bundle local com os arquivos declarados em artifacts[].file.
+  --help             Mostra esta ajuda.
+
+Exemplo:
+  release-platform flow candidate --plan candidate.yaml --repo . --bundle ./out
+`;
+
+const FLOW_PROMOTE_HELP = `Uso: release-platform flow promote --plan <arquivo> [opções]
+
+Lê o plano final e promove o candidate já registrado, conservando os mesmos
+artefatos, sem rebuild. A autorização não pertence ao plano nem ao checkout:
+precisa vir de fonte externa já verificada, injetada pelo chamador autorizado.
+Sem essa fonte, falha fechada.
+
+Opções:
+  --plan <arquivo>   Plano de promoção YAML/JSON. Obrigatório.
+  --repo <dir>       Checkout do produto. Padrão: diretório atual.
+  --help             Mostra esta ajuda.
+
+Exemplo:
+  release-platform flow promote --plan final.yaml --repo .
+`;
+
 const OPTIONS = {
   latest: { type: 'string' },
   date: { type: 'string' },
@@ -142,6 +195,7 @@ const OPTIONS = {
   manifest: { type: 'string' },
   repo: { type: 'string' },
   bundle: { type: 'string' },
+  plan: { type: 'string' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -149,7 +203,7 @@ class UsageError extends Error {
   override readonly name = 'UsageError';
 }
 
-function main(argv: readonly string[]): number {
+function main(argv: readonly string[], adapters: FlowAdapters = REAL_FLOW_ADAPTERS): number | Promise<number> {
   if (argv.length === 0) {
     process.stdout.write(GLOBAL_HELP);
     return 0;
@@ -216,6 +270,23 @@ function main(argv: readonly string[]): number {
       return 0;
     }
     return artifactVerify(rest);
+  }
+  if (command === 'flow') {
+    if (subcommand === 'candidate') {
+      if (hasHelp(rest)) {
+        process.stdout.write(FLOW_CANDIDATE_HELP);
+        return 0;
+      }
+      return runFlowCandidate(rest, adapters).then(() => 0);
+    }
+    if (subcommand === 'promote') {
+      if (hasHelp(rest)) {
+        process.stdout.write(FLOW_PROMOTE_HELP);
+        return 0;
+      }
+      return runFlowPromotion(rest, adapters).then(() => 0);
+    }
+    return unknownSubcommand(command, subcommand, 'flow candidate|flow promote');
   }
   throw new UsageError(`Comando desconhecido: ${command}`);
 }
@@ -342,17 +413,172 @@ function artifactVerify(args: readonly string[]): number {
   return 0;
 }
 
-try {
-  process.exitCode = main(process.argv.slice(2));
-} catch (error) {
-  if (error instanceof UsageError) {
-    process.stderr.write(`erro de uso: ${error.message}\n`);
-    process.exitCode = 2;
-  } else if (error instanceof Error) {
-    process.stderr.write(`erro: ${error.message}\n`);
-    process.exitCode = 1;
-  } else {
-    process.stderr.write(`erro: ${String(error)}\n`);
-    process.exitCode = 1;
+/** Transporte e fatos externos entregues por um chamador autorizado. */
+export type FlowAdapters = {
+  /** Abre o transporte condicional do histórico para o produto já validado. */
+  openStore(context: FlowContext): ConditionalStore;
+  /**
+   * Autorização de promoção já verificada pela fonte externa. Ausente ou nula
+   * mantém a promoção fechada; a CLI nunca deriva aprovação do plano/checkout.
+   */
+  authorization?(context: FlowContext): PromotionAuthorization | null;
+  /** Verificador autorizado de artefato já publicado; ausente recusa o candidate. */
+  verifyPublished?(context: FlowContext): PublishedArtifactVerifier | undefined;
+  now?(): Date;
+  write?(text: string): void;
+};
+
+export type FlowContext = {
+  readonly product: string;
+  readonly repoDir: string;
+  readonly plan: CandidatePlan | PromotionPlan;
+};
+
+export class FlowCliError extends Error {
+  override readonly name = 'FlowCliError';
+}
+
+const ADAPTER_MISSING =
+  'adaptador autorizado ausente: a CLI não lê ambiente, credenciais, rede nem aprovação do checkout';
+
+/** Falha fechada: nenhum adaptador real é presumido nesta revisão. */
+export const REAL_FLOW_ADAPTERS: FlowAdapters = {
+  openStore: () => {
+    throw new FlowCliError(`${ADAPTER_MISSING}; injete o transporte do histórico`);
+  },
+  authorization: () => null,
+};
+
+/**
+ * Fonte S3 explícita para o chamador autorizado. A configuração é entregue
+ * como argumento; nada é lido de ambiente e nenhuma conexão ocorre aqui.
+ */
+export function s3ConditionalStore(
+  config: S3ConditionalConfig,
+  now: () => Date = () => new Date(),
+): ConditionalStore {
+  return new S3ConditionalStore(config, now);
+}
+
+/**
+ * Valida o produto declarado no plano contra a receita do checkout. O plano
+ * não é autoridade de identidade: distribution.yaml e AGENTS.md prevalecem.
+ */
+export function validateFlowProduct(repoDir: string, product: string): string {
+  const root = resolve(repoDir);
+  let identity: ReturnType<typeof readIdentity>;
+  try {
+    const manifest = loadProductManifest(resolve(root, 'distribution.yaml'), { repoDir: root });
+    if ((manifest.mode ?? 'standard') !== 'standard') {
+      throw new FlowCliError('modalidade override reservada; use standard');
+    }
+    identity = readIdentity(root);
+  } catch (error) {
+    if (error instanceof FlowCliError) throw error;
+    throw new FlowCliError(
+      `receita inválida em ${root}: ${error instanceof Error ? error.message : 'não foi possível validar'}`,
+    );
+  }
+  if (identity.repository !== product) {
+    throw new FlowCliError(
+      `plano declara produto ${product}, mas a receita identifica ${identity.repository}`,
+    );
+  }
+  return product;
+}
+
+function flowContext(args: readonly string[]): {
+  readonly repoDir: string;
+  readonly planFile: string;
+} {
+  const { values } = parse(args);
+  if (values.plan === undefined) throw new UsageError('flow exige --plan <arquivo>');
+  return { repoDir: resolve(values.repo ?? process.cwd()), planFile: values.plan };
+}
+
+function loadPlanFile<T>(file: string, parsePlan: (raw: unknown, label: string) => T): T {
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(readFileSync(file, 'utf8'));
+  } catch (error) {
+    throw new FlowCliError(
+      `plano ${file}: ${error instanceof Error ? error.message : 'não foi possível ler'}`,
+    );
+  }
+  return parsePlan(parsed, file);
+}
+
+/** QA: valida produto/artefatos e registra o candidate no transporte injetado. */
+export async function runFlowCandidate(
+  args: readonly string[],
+  adapters: FlowAdapters = REAL_FLOW_ADAPTERS,
+): Promise<void> {
+  const { values } = parse(args);
+  const { repoDir, planFile } = flowContext(args);
+  const plan = loadPlanFile(planFile, parseCandidatePlan);
+  const product = validateFlowProduct(repoDir, plan.product);
+  const context: FlowContext = { product, repoDir, plan };
+  const now = adapters.now ?? (() => new Date());
+  const history = new HistoryStore(adapters.openStore(context), product, now);
+  const flow = new ReleaseFlow(history, now);
+  const verifyPublished = adapters.verifyPublished?.(context);
+  const result = await recordCandidate(flow, plan, {
+    ...(values.bundle === undefined ? {} : { bundle: resolve(values.bundle) }),
+    ...(verifyPublished === undefined ? {} : { verifyPublished }),
+  });
+  (adapters.write ?? process.stdout.write)(
+    `candidate registrado: ${product} ${plan.version} revisão ${result.head.revision} `
+      + `${result.record.digest}\n`,
+  );
+}
+
+/**
+ * MAIN: exige autorização externa já verificada e promove sem rebuild.
+ * A autorização não é lida do plano nem de arquivo do checkout.
+ */
+export async function runFlowPromotion(
+  args: readonly string[],
+  adapters: FlowAdapters = REAL_FLOW_ADAPTERS,
+): Promise<void> {
+  const { repoDir, planFile } = flowContext(args);
+  const plan = loadPlanFile(planFile, parsePromotionPlan);
+  const product = validateFlowProduct(repoDir, plan.product);
+  const context: FlowContext = { product, repoDir, plan };
+  const authorization = adapters.authorization?.(context) ?? null;
+  if (authorization === null) {
+    throw new FlowCliError(
+      `${ADAPTER_MISSING} para a promoção; a aprovação precisa vir de fonte externa já verificada`,
+    );
+  }
+  const now = adapters.now ?? (() => new Date());
+  const history = new HistoryStore(adapters.openStore(context), product, now);
+  const flow = new ReleaseFlow(history, now);
+  const result = await recordPromotion(history, flow, plan, authorization, now());
+  (adapters.write ?? process.stdout.write)(
+    `promoção registrada: ${product} ${plan.version} revisão ${result.head.revision} `
+      + `${result.record.digest}\n`,
+  );
+}
+
+function isMainModule(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  return import.meta.url === pathToFileURL(resolve(entry)).href;
+}
+
+if (isMainModule()) {
+  try {
+    process.exitCode = await main(process.argv.slice(2));
+  } catch (error) {
+    if (error instanceof UsageError) {
+      process.stderr.write(`erro de uso: ${error.message}\n`);
+      process.exitCode = 2;
+    } else if (error instanceof Error) {
+      process.stderr.write(`erro: ${error.message}\n`);
+      process.exitCode = 1;
+    } else {
+      process.stderr.write(`erro: ${String(error)}\n`);
+      process.exitCode = 1;
+    }
   }
 }
