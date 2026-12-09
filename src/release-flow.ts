@@ -8,6 +8,7 @@
 import {
   HistoryStore,
   digestOf,
+  sameArtifacts,
   type CommitResult,
   type HistoryArtifact,
   type HistoryRecord,
@@ -42,8 +43,36 @@ export class ReleaseFlow {
   constructor(private readonly history: HistoryStore,
     private readonly now: () => Date = () => new Date()) {}
 
-  /** QA: verifica e registra o candidato; não altera versão final nem publica artefato real. */
+  /** Produto do histórico ligado a este fluxo; nunca cruze stores de produtos distintos. */
+  get product(): string {
+    return this.history.product;
+  }
+
+  /**
+   * QA: verifica e registra o candidato; não altera versão final nem publica artefato real.
+   *
+   * Idempotência é por `operationId` (version+commit no chamador): uma repetição
+   * exata devolve o registro existente sem re-verificar nem criar revisão nova.
+   * Mesma operação com identidade ou conjunto divergente é conflito.
+   */
   async candidate(input: CandidateInput): Promise<CommitResult> {
+    const replay = await this.history.findOperation(input.operationId);
+    if (replay) {
+      if (replay.kind !== 'candidate-published'
+        || replay.version !== input.version
+        || replay.sourceCommit !== input.sourceCommit
+        || !sameArtifacts(replay.artifacts, input.artifacts)) {
+        throw new ReleaseFlowError('operação já registrada com identidade divergente');
+      }
+      const current = await this.history.readHead();
+      if (!current) throw new ReleaseFlowError('histórico sem head para operação já registrada');
+      return {
+        record: { digest: digestOf(replay), event: replay },
+        head: current.head,
+        etag: current.etag,
+        created: false,
+      };
+    }
     if (input.verify) await input.verify();
     const head = await this.history.readHead();
     return this.history.commit({

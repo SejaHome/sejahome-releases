@@ -211,13 +211,17 @@ export type CommitResult = {
 };
 
 export class HistoryStore {
+  readonly product: string;
+
   constructor(
     private readonly store: ConditionalStore,
-    private readonly product: string,
+    product: string,
     private readonly now: () => Date = () => new Date(),
   ) {
     checkedProduct(product);
+    this.product = product;
   }
+
 
   async readHead(): Promise<{ head: HistoryHead; etag: string } | null> {
     const stored = await this.store.get(headKey(this.product));
