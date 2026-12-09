@@ -66,3 +66,40 @@ export {
   type ReleaseFragment,
   type ReleaseNotes,
 } from './release-notes.js';
+
+export {
+  HISTORY_KINDS,
+  HISTORY_SCHEMA,
+  HistoryConflictError,
+  HistoryError,
+  HistoryIntegrityError,
+  HistoryStore,
+  compareArtifacts,
+  digestOf,
+  headKey,
+  recordKey,
+  sameArtifacts,
+  type CommitInput,
+  type CommitResult,
+  type ConditionalStore,
+  type HistoryArtifact,
+  type HistoryEvent,
+  type HistoryHead,
+  type HistoryKind,
+  type HistoryRecord,
+  type StoredObject,
+} from './history.js';
+
+export {
+  S3ConditionalError,
+  S3ConditionalStore,
+  type S3ConditionalConfig,
+} from './s3-store.js';
+
+export {
+  PromotionError,
+  validatePromotion,
+  type PromotionAuthorization,
+  type PromotionPlan,
+  type PromotionRequest,
+} from './promotion.js';
