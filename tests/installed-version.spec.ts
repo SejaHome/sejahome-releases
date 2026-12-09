@@ -1,0 +1,238 @@
+import assert from 'node:assert/strict';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+
+import {
+  InstalledVersionError,
+  formatInstalledLabel,
+  readInstalledVersion,
+  updateDevReference,
+  validateInstalledVersion,
+  writeInstalledVersion,
+  type DevReference,
+  type InstalledVersion,
+} from '../src/installed-version.js';
+
+const COMMIT = 'a'.repeat(40);
+const REFERENCE_COMMIT = 'b'.repeat(40);
+const DIGEST = `sha256:${'c'.repeat(64)}`;
+const REFERENCE_DIGEST = `sha256:${'d'.repeat(64)}`;
+const INSTALLED_AT = '2026-12-09T12:00:00Z';
+
+const cleanups: string[] = [];
+test.after(() => {
+  for (const dir of cleanups) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'installed-version-'));
+  cleanups.push(dir);
+  return dir;
+}
+
+function qa(overrides: Partial<InstalledVersion> = {}): InstalledVersion {
+  return {
+    schema: 1,
+    environment: 'qa',
+    version: '2026.12.03-rc08',
+    commit: COMMIT,
+    artifacts: [{ name: 'bundle', digest: DIGEST }],
+    installedAt: INSTALLED_AT,
+    ...overrides,
+  };
+}
+
+function dev(overrides: Partial<InstalledVersion> = {}): InstalledVersion {
+  return {
+    schema: 1,
+    environment: 'dev',
+    version: null,
+    commit: COMMIT,
+    artifacts: [{ name: 'bundle', digest: DIGEST }],
+    installedAt: INSTALLED_AT,
+    devReference: {
+      version: '2026.12.03-rc08',
+      commit: REFERENCE_COMMIT,
+      artifacts: [{ name: 'oci', digest: REFERENCE_DIGEST }],
+    },
+    ...overrides,
+  };
+}
+
+function fileIn(dir: string): string {
+  return join(dir, 'data', 'app', 'config', 'version.json');
+}
+
+function assertTempFree(file: string): void {
+  const entries = readdirSync(dirname(file));
+  assert.deepEqual(entries.filter((entry) => entry.endsWith('.tmp')), []);
+}
+
+test('valida a identidade por ambiente e deriva o rótulo visual sem gravar +dev', () => {
+  const devValue = validateInstalledVersion(dev());
+  assert.equal(devValue.version, null);
+  assert.equal(devValue.devReference?.version, '2026.12.03-rc08');
+  assert.equal(formatInstalledLabel(devValue, 'AYHA'), 'AYHA-DEV 2026.12.03-rc08+dev');
+  assert.ok(!JSON.stringify(devValue).includes('+dev'));
+
+  const withoutOfficial = validateInstalledVersion({ ...dev(), devReference: null });
+  assert.equal(formatInstalledLabel(withoutOfficial, 'AYHA'), 'AYHA-DEV');
+
+  const qaValue = validateInstalledVersion(qa());
+  assert.equal(formatInstalledLabel(qaValue, 'AYHA'), 'AYHA-QA 2026.12.03-rc08');
+
+  const prodValue = validateInstalledVersion({
+    ...qa(),
+    environment: 'prod',
+    version: '2026.12.03',
+  });
+  assert.equal(formatInstalledLabel(prodValue, 'AYHA'), 'AYHA 2026.12.03');
+});
+
+test('recusa sufixo +dev, identidade curta e cruzamento entre versão e ambiente', () => {
+  const invalid: unknown[] = [
+    { ...dev(), version: '2026.12.03-rc08' },
+    { ...dev(), version: '2026.12.03-rc08+dev' },
+    { ...qa(), version: '2026.12.03-rc08+dev' },
+    { ...qa(), version: '2026.12.03' },
+    { ...qa(), environment: 'prod', version: '2026.12.03-rc08' },
+    { ...qa(), environment: 'qa', version: null },
+    { ...qa(), environment: 'prod', version: '2026.12.03', devReference: null },
+    { ...qa(), commit: 'abc123' },
+    { ...qa(), artifacts: [{ name: 'bundle', digest: 'sha256:abc' }] },
+    { ...qa(), artifacts: [
+      { name: 'bundle', digest: DIGEST },
+      { name: 'bundle', digest: DIGEST },
+    ] },
+  ];
+
+  for (const value of invalid) {
+    assert.throws(
+      () => validateInstalledVersion(value),
+      (error: unknown) => error instanceof InstalledVersionError,
+      JSON.stringify(value),
+    );
+  }
+});
+
+test('leitura é dinâmica e observa substituição atômica externa', () => {
+  const dir = tempDir();
+  const file = fileIn(dir);
+
+  writeInstalledVersion(file, qa());
+  assert.equal(readInstalledVersion(file).version, '2026.12.03-rc08');
+
+  writeInstalledVersion(file, { ...qa(), version: '2026.12.04-rc01' });
+  assert.equal(readInstalledVersion(file).version, '2026.12.04-rc01');
+
+  const external = join(dir, 'external.json');
+  writeFileSync(external, JSON.stringify({ ...qa(), version: '2026.12.05-rc02' }));
+  renameSync(external, file);
+  assert.equal(readInstalledVersion(file).version, '2026.12.05-rc02');
+});
+
+test('escrita atômica cria diretório, persiste JSON e não deixa temporário', () => {
+  const dir = tempDir();
+  const file = fileIn(dir);
+
+  writeInstalledVersion(file, qa());
+
+  assert.deepEqual(readdirSync(dirname(file)), ['version.json']);
+  assertTempFree(file);
+  const text = readFileSync(file, 'utf8');
+  assert.match(text, /\n$/);
+  assert.equal(JSON.parse(text).commit, COMMIT);
+});
+
+test('referência DEV preserva a identidade instalada e não vira identidade', () => {
+  const dir = tempDir();
+  const file = fileIn(dir);
+  const initial = dev();
+  writeInstalledVersion(file, initial);
+
+  const reference: DevReference = {
+    version: '2026.12.03',
+    commit: REFERENCE_COMMIT,
+    artifacts: [{ name: 'oci', digest: REFERENCE_DIGEST }],
+  };
+  const updated = updateDevReference(file, reference);
+  const reread = readInstalledVersion(file);
+
+  assert.equal(updated.version, null);
+  assert.equal(reread.version, initial.version);
+  assert.equal(reread.commit, initial.commit);
+  assert.deepEqual(reread.artifacts, initial.artifacts);
+  assert.equal(reread.installedAt, initial.installedAt);
+  assert.deepEqual(reread.devReference, reference);
+  assert.equal(formatInstalledLabel(reread, 'AYHA'), 'AYHA-DEV 2026.12.03+dev');
+  assertTempFree(file);
+
+  const cleared = updateDevReference(file, null);
+  assert.equal(cleared.commit, initial.commit);
+  assert.equal(formatInstalledLabel(cleared, 'AYHA'), 'AYHA-DEV');
+});
+
+test('referência DEV é recusada em QA sem alterar o metadata real', () => {
+  const dir = tempDir();
+  const file = fileIn(dir);
+  writeInstalledVersion(file, qa());
+  const before = readFileSync(file, 'utf8');
+
+  assert.throws(
+    () => updateDevReference(file, {
+      version: '2026.12.03',
+      commit: REFERENCE_COMMIT,
+      artifacts: [{ name: 'oci', digest: REFERENCE_DIGEST }],
+    }),
+    InstalledVersionError,
+  );
+
+  assert.equal(readFileSync(file, 'utf8'), before);
+  assertTempFree(file);
+});
+
+test('falha de validação não altera metadata nem cria temporário', () => {
+  const dir = tempDir();
+  const file = fileIn(dir);
+  writeInstalledVersion(file, qa());
+  const before = readFileSync(file, 'utf8');
+
+  assert.throws(
+    () => writeInstalledVersion(file, { ...qa(), commit: 'curto' }),
+    InstalledVersionError,
+  );
+
+  assert.equal(readFileSync(file, 'utf8'), before);
+  assert.deepEqual(readdirSync(dirname(file)), ['version.json']);
+  assertTempFree(file);
+});
+
+test('falha de rename limpa o temporário e preserva o destino', () => {
+  const dir = tempDir();
+  const target = join(dir, 'version.json');
+  mkdirSync(target);
+  writeFileSync(join(target, 'sentinel'), 'preservado');
+
+  assert.throws(
+    () => writeInstalledVersion(target, qa()),
+    (error: unknown) => {
+      assert.ok(error instanceof InstalledVersionError);
+      assert.match(error.message, /preservado ou ausente/);
+      return true;
+    },
+  );
+
+  assert.equal(readFileSync(join(target, 'sentinel'), 'utf8'), 'preservado');
+  assert.deepEqual(readdirSync(dir), ['version.json']);
+  assertTempFree(target);
+});

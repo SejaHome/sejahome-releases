@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sejahome.local/schemas/installed-version.schema.json",
+  "title": "Metadados da versão instalada SejaHome",
+  "description": "data/<repo>/config/version.json. Registra a identidade efetiva instalada, separada da referência DEV. O ambiente e a versão são campos independentes; sufixos de exibição como +dev nunca pertencem aos dados.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "environment", "version", "commit", "artifacts"],
+  "properties": {
+    "schema": { "const": 1 },
+    "environment": { "enum": ["dev", "qa", "prod"] },
+    "version": {
+      "anyOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/officialVersion" }
+      ]
+    },
+    "commit": { "$ref": "#/$defs/commit" },
+    "artifacts": { "$ref": "#/$defs/artifacts" },
+    "installedAt": { "$ref": "#/$defs/utcTimestamp" },
+    "devReference": {
+      "anyOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/devReference" }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "environment": { "const": "dev" } },
+        "required": ["environment"]
+      },
+      "then": {
+        "properties": { "version": { "type": "null" } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "environment": { "const": "qa" } },
+        "required": ["environment"]
+      },
+      "then": {
+        "properties": { "version": { "$ref": "#/$defs/candidateVersion" } },
+        "not": {
+          "required": ["devReference"],
+          "properties": { "devReference": true }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "environment": { "const": "prod" } },
+        "required": ["environment"]
+      },
+      "then": {
+        "properties": { "version": { "$ref": "#/$defs/finalVersion" } },
+        "not": {
+          "required": ["devReference"],
+          "properties": { "devReference": true }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "finalVersion": {
+      "type": "string",
+      "pattern": "^[0-9]{4}\\.(0[1-9]|1[0-2])\\.(0[1-9]|[1-9][0-9])$"
+    },
+    "candidateVersion": {
+      "type": "string",
+      "pattern": "^[0-9]{4}\\.(0[1-9]|1[0-2])\\.(0[1-9]|[1-9][0-9])-rc(0[1-9]|[1-9][0-9])$"
+    },
+    "officialVersion": {
+      "anyOf": [
+        { "$ref": "#/$defs/finalVersion" },
+        { "$ref": "#/$defs/candidateVersion" }
+      ]
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "digest"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+          "digest": { "$ref": "#/$defs/digest" }
+        }
+      },
+      "uniqueItems": true
+    },
+    "devReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "commit", "artifacts"],
+      "properties": {
+        "version": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/officialVersion" }
+          ]
+        },
+        "commit": { "$ref": "#/$defs/commit" },
+        "artifacts": { "$ref": "#/$defs/artifacts" }
+      }
+    },
+    "utcTimestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    }
+  }
+}
