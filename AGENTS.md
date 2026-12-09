@@ -2,6 +2,7 @@
 
 - Repositório: sejahome-releases
 - Prefixo de projetos: RELEASES
+- Categoria: tool
 - Finalidade: camada genérica de release e orquestração de publicação dos produtos SejaHome.
 
 # AGENTS.md — sejahome-releases

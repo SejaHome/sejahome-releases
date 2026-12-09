@@ -16,6 +16,7 @@ import {
   writeReleaseNotes,
 } from '../src/release-notes.js';
 import { loadManifestFile, verifyArtifacts } from '../src/manifest.js';
+import { loadProductManifest, readIdentity } from '../src/product.js';
 import {
   parseStateRecord,
   validateTransition,
@@ -30,6 +31,7 @@ Uso:
 Comandos:
   version next            Calcula a próxima RC.
   manifest validate       Valida um manifesto de release.
+  product validate        Valida release.yaml e a identidade do repositório.
   notes build             Gera notas, changelog, checklist e índice público.
   state validate-transition  Valida transição entre registros de estado.
   artifact verify         Confere o manifesto e digests de um bundle local.
@@ -60,6 +62,18 @@ Opções:
 
 Exemplo:
   release-platform manifest validate fixtures/release.example.yaml
+`;
+
+const PRODUCT_HELP = `Uso: release-platform product validate <release.yaml> [--repo <dir>]
+
+Valida o contrato declarativo e a categoria do AGENTS.md local.
+
+Opções:
+  --repo <dir>   Raiz do repositório. Padrão: diretório atual.
+  --help         Mostra esta ajuda.
+
+Exemplo:
+  release-platform product validate release.yaml --repo .
 `;
 
 const NOTES_HELP = `Uso: release-platform notes build --fragments <dir> --out <dir> [opções]
@@ -126,6 +140,7 @@ const OPTIONS = {
   from: { type: 'string' },
   to: { type: 'string' },
   manifest: { type: 'string' },
+  repo: { type: 'string' },
   bundle: { type: 'string' },
   help: { type: 'boolean', short: 'h' },
 } as const;
@@ -167,6 +182,14 @@ function main(argv: readonly string[]): number {
       return 0;
     }
     return manifestValidate(rest);
+  }
+  if (command === 'product') {
+    if (subcommand !== 'validate') return unknownSubcommand(command, subcommand, 'product validate');
+    if (hasHelp(rest)) {
+      process.stdout.write(PRODUCT_HELP);
+      return 0;
+    }
+    return productValidate(rest);
   }
   if (command === 'notes') {
     if (subcommand !== 'build') return unknownSubcommand(command, subcommand, 'notes build');
@@ -242,6 +265,20 @@ function manifestValidate(args: readonly string[]): number {
   process.stdout.write(
     `manifesto válido: ${manifest.product} ${manifest.version} (${manifest.state})\n`,
   );
+  return 0;
+}
+
+function productValidate(args: readonly string[]): number {
+  const { values, positionals } = parse(args);
+  const file = positionals[0];
+  if (file === undefined) throw new UsageError('product validate exige o caminho do release.yaml');
+  if (positionals.length > 1) throw new UsageError('product validate aceita apenas um arquivo');
+  const repoDir = values.repo ?? process.cwd();
+  const manifest = loadProductManifest(file, { repoDir });
+  const identity = readIdentity(repoDir);
+  const files = manifest.files?.length ?? 0;
+  const images = manifest.images?.length ?? 0;
+  process.stdout.write(`produto válido: ${identity.repository} (${identity.category}); files=${files} images=${images}\n`);
   return 0;
 }
 

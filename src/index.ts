@@ -103,3 +103,21 @@ export {
   type PromotionPlan,
   type PromotionRequest,
 } from './promotion.js';
+
+export {
+  INSTALL_METHODS,
+  PRODUCT_CATEGORIES,
+  ProductContractError,
+  loadProductManifest,
+  readIdentity,
+  validateProductManifest,
+  type InstallMethod,
+  type ProductCategory,
+  type ProductFile,
+  type ProductIdentity,
+  type ProductImage,
+  type ProductInstallTarget,
+  type ProductManifest,
+  type ProductUpstream,
+  type ProductValidationOptions,
+} from './product.js';

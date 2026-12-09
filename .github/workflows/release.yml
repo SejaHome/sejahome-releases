@@ -1,0 +1,16 @@
+name: Release
+
+# Tool sem artefatos distribuíveis nesta etapa: o merge valida o contrato.
+# A publicação central e a identidade de histórico entram quando o fluxo for
+# autorizado, sem criar uma exceção para este repositório.
+
+on:
+  push:
+    branches: [qa, main]
+
+permissions:
+  contents: read
+
+jobs:
+  validar:
+    uses: ./.github/workflows/validate.yml
