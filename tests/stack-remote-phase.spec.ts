@@ -301,16 +301,35 @@ test('apply remoto usa entradas fixas e o staging da própria execução como re
       'test "$RELEASE_MODE" = apply && test "$RELEASE_STACK_ASSIGNED_IDS" = \'["alpha"]\' || exit 99',
       'test "$RELEASE_BUNDLE" = "$RELEASE_STACK_RECEIPT_DIR/bundle" || exit 98',
       'test "$RELEASE_RESULT" = "$RELEASE_STACK_RECEIPT_DIR/apply-result.json" || exit 97',
+      'case "$RELEASE_STACK_COMPOSE_DIR" in /*) ;; *) exit 96 ;; esac',
+      'test "$RELEASE_STACK_COMPOSE_DIR" = "$MOCK_EXPECTED_COMPOSE_DIR" || exit 95',
       'printf \'%s\\n\' \'{"ok":true,"receipt":"applied"}\' > "$RELEASE_RESULT"',
     ].join('\n'));
+    const composeDir = join(fixture.root, 'installed', 'alpha', 'compose');
     const applied = run(fixture, 'apply', {
       RELEASE_REMOTE_RUNTIME: runtime, RELEASE_VERSION: '2026.11.04~rc1',
       RELEASE_DIGEST: `sha256:${'a'.repeat(64)}`, RELEASE_STACK_PARENT: join(fixture.root, 'installed'),
       RELEASE_STACK_CATALOG: join(fixture.root, 'stacks.yaml'), RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+      RELEASE_STACK_COMPOSE_DIR: composeDir, MOCK_EXPECTED_COMPOSE_DIR: composeDir,
     });
     assert.equal(applied.status, 0, applied.stderr);
     assert.deepEqual(JSON.parse(applied.stdout), { ok: true, receipt: 'applied' });
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
+  }
+
+  const relative = makeFixture();
+  try {
+    const refused = run(relative, 'apply', {
+      RELEASE_REMOTE_RUNTIME: join(relative.root, 'runtime'), RELEASE_VERSION: '2026.11.04~rc1',
+      RELEASE_DIGEST: `sha256:${'a'.repeat(64)}`, RELEASE_STACK_PARENT: join(relative.root, 'installed'),
+      RELEASE_STACK_CATALOG: join(relative.root, 'stacks.yaml'), RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+      RELEASE_STACK_COMPOSE_DIR: 'installed/alpha/compose',
+    });
+    assert.equal(refused.status, 64);
+    assert.match(refused.stderr, /compose-dir absoluto/);
+    assert.equal(existsSync(relative.callLog), false);
+  } finally {
+    rmSync(relative.root, { recursive: true, force: true });
   }
 });
