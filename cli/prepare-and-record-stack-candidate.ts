@@ -14,8 +14,10 @@
  *
  * Depois disso o módulo compõe a identidade do candidate com a versão e o
  * commit de origem informados e só então registra. A ordem é a da própria
- * sequência de `await`: imagem, bundle, armazenamento e registro. Nenhuma
- * aprovação, deploy, workflow, S3 ou commit é criado neste arquivo.
+ * sequência de `await`: imagem, bundle, armazenamento e registro. O callback
+ * opcional `beforeRecord` roda depois das verificações publicadas e antes do
+ * registro, para o chamador persistir o manifesto sem antecipar aprovação.
+ * Nenhuma aprovação, deploy, workflow, S3 ou commit é criado neste arquivo.
  */
 import { basename, join, resolve } from 'node:path';
 
@@ -136,6 +138,11 @@ export type PrepareAndRecordStackCandidateOptions = {
   readonly adapters: FlowAdapters;
   /** Verificador autorizado dos dois objetos publicados; obrigatório. */
   readonly verifyPublished: PublishedArtifactVerifier;
+  /**
+   * Etapa opcional depois da verificação dos dois objetos publicados e antes
+   * do registro oficial (pré-registro). Falha aqui impede o registro.
+   */
+  readonly beforeRecord?: (input: StackCandidateInput) => void | Promise<void>;
 };
 
 export type PrepareAndRecordStackCandidateResult = {
@@ -300,6 +307,7 @@ export async function prepareAndRecordStackCandidate(
     bundleDir: outputDir,
     adapters,
     verifyPublished,
+    ...(options.beforeRecord === undefined ? {} : { beforeRecord: options.beforeRecord }),
   };
   await recordPreparedStackCandidate(candidate, recordOptions);
 

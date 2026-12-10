@@ -13,7 +13,9 @@
  * - cada objeto publicado precisa passar pelo verificador autorizado
  *   injetado; ausência ou falha recusa o candidate;
  * - o produto é conferido contra a receita local antes de qualquer
- *   verificação externa.
+ *   verificação externa;
+ * - `beforeRecord`, quando informado, roda depois de todas as verificações e
+ *   antes do handler oficial; falha nele impede o registro.
  *
  * A CLI e o workflow continuam fora deste módulo: o chamador autorizado
  * entrega o transporte (`FlowAdapters`) e o verificador explicitamente.
@@ -51,6 +53,13 @@ export type OfficialStackCandidateOptions = {
    * o candidate é recusado e nada é gravado.
    */
   readonly verifyPublished?: PublishedArtifactVerifier;
+  /**
+   * Etapa opcional executada depois da prova local e das verificações
+   * publicadas, imediatamente antes do registro oficial. Serve para persistir
+   * o manifesto da RC. Falha aqui recusa o candidate e impede o registro;
+   * nenhum campo de autorização nasce deste callback.
+   */
+  readonly beforeRecord?: (input: StackCandidateInput) => void | Promise<void>;
 };
 
 export class OfficialStackCandidateError extends Error {
@@ -116,6 +125,10 @@ export async function recordPreparedStackCandidate(
   const local = plan.artifacts.filter((artifact) => artifact.file !== undefined);
   await verifyPlanArtifacts(local, { bundle: options.bundleDir });
   await verifyPublishedArtifacts(plan.artifacts, verify);
+
+  if (options.beforeRecord !== undefined) {
+    await options.beforeRecord(input);
+  }
 
   const verified = new Set(plan.artifacts.map(artifactKey));
   const adapters: FlowAdapters = {
