@@ -764,7 +764,7 @@ jobs:
           RELEASE_STACK_CATALOG: ${{ inputs.catalog }}
           RELEASE_STACK_ASSIGNED_IDS: ${{ inputs.assigned-ids }}
           # Só aponta para o Compose operacional quando a verificação o publicou.
-          RELEASE_STACK_COMPOSE_DIR: ${{ inputs.environment == 'qa' || inputs.environment == 'production' ? inputs.compose-dir : '' }}
+          RELEASE_STACK_COMPOSE_DIR: ${{ (inputs.environment == 'qa' || inputs.environment == 'production') && inputs['compose-dir'] || '' }}
         run: bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" catalog
 
       - name: Check de stacks pelo instalador comum
