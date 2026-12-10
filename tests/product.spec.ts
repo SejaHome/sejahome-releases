@@ -152,6 +152,61 @@ test('standard é o padrão e override é recusado sem execução silenciosa', (
     ProductContractError);
 });
 
+test('publicIdentity exige projeção version.json em árvore DEV declarada', () => {
+  const dir = repo('service', {
+    schema: 1,
+    files: [
+      { source: 'docs', target: 'docs-public/docs', environments: ['dev'] },
+      { source: 'mkdocs.yml', target: 'docs-public/mkdocs.yml' },
+    ],
+    install: { dev: { method: 'compose', targetRef: 'docs-public' } },
+    publicIdentity: 'docs-public/docs/version.json',
+  }, { 'docs/index.md': '# x\n', 'mkdocs.yml': 'site_name: x\n' });
+  assert.equal(
+    loadProductManifest(join(dir, 'distribution.yaml'), { repoDir: dir }).publicIdentity,
+    'docs-public/docs/version.json',
+  );
+
+  const base = {
+    schema: 1,
+    files: [{ source: 'docs', target: 'docs-public/docs' }],
+    install: { dev: { method: 'compose', targetRef: 'docs-public' } },
+  };
+
+  for (const identity of ['version.json', '/docs-public/version.json', 'docs-public/docs/identity.json']) {
+    assert.throws(() => validateProductManifest({ ...base, publicIdentity: identity }, { repoDir: dir }),
+      ProductContractError, identity);
+  }
+  assert.throws(() => validateProductManifest({
+    ...base, publicIdentity: 'docs-public/docs/../version.json',
+  }, { repoDir: dir }), /segmento/);
+  assert.throws(() => validateProductManifest({
+    ...base, install: undefined, publicIdentity: 'docs-public/docs/version.json',
+  }, { repoDir: dir }), /exige install\.dev/);
+  assert.throws(() => validateProductManifest({
+    ...base, publicIdentity: 'docs-public/version.json',
+  }, { repoDir: dir }), /aplicável a DEV/);
+  assert.throws(() => validateProductManifest({
+    ...base,
+    files: [{ source: 'docs', target: 'docs-public/docs', environments: ['qa'] }],
+    publicIdentity: 'docs-public/docs/version.json',
+  }, { repoDir: dir }), /aplicável a DEV/);
+  assert.throws(() => validateProductManifest({
+    ...base,
+    files: [{ source: 'mkdocs.yml', target: 'docs-public/docs' }],
+    publicIdentity: 'docs-public/docs/version.json',
+  }, { repoDir: dir }), /árvore/);
+  assert.throws(() => validateProductManifest({
+    schema: 1,
+    files: [
+      { source: 'docs', target: 'docs-public/docs' },
+      { source: 'docs', target: 'docs-public/docs/version.json/assets' },
+    ],
+    install: base.install,
+    publicIdentity: 'docs-public/docs/version.json',
+  }, { repoDir: dir }), /ancestral/);
+});
+
 test('identidade e schema estritos', () => {
   assert.throws(() => validateProductManifest({ schema: 1, extra: true }), ProductContractError);
   assert.throws(() => validateProductManifest({ schema: 2 }), ProductContractError);

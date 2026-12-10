@@ -50,6 +50,12 @@ export type ProductUpstream = {
 export type ProductManifest = {
   readonly schema: 1;
   readonly mode?: 'standard' | 'override';
+  /**
+   * Caminho relativo à raiz `volumes/` onde a publicação DEV projeta a
+   * identidade pública mínima. Não é distribuído por `files/` e nunca contém
+   * digests. Ausente desabilita a projeção, sem alterar o fluxo existente.
+   */
+  readonly publicIdentity?: string;
   readonly images?: readonly ProductImage[];
   readonly files?: readonly ProductFile[];
   readonly install?: Readonly<Partial<Record<'dev' | 'qa' | 'prod', ProductInstallTarget>>>;
@@ -129,6 +135,67 @@ function checkRelative(value: string, field: string, issues: string[]): string {
   return normalized;
 }
 
+function checkPublicIdentity(
+  manifest: ProductManifest,
+  repoDir: string | undefined,
+  issues: string[],
+): void {
+  const value = manifest.publicIdentity;
+  if (value === undefined) return;
+  const field = 'publicIdentity';
+
+  if (isAbsolute(value) || value.includes('\\') || value.includes('\0')) {
+    issues.push(`${field} deve ser caminho relativo com separador /`);
+    return;
+  }
+  const segments = value.split('/');
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    issues.push(`${field} não pode ter segmento vazio, '.' ou '..'`);
+  }
+  if (/[*?[\]{}]/.test(value)) issues.push(`${field} não aceita glob`);
+  if (segments.length < 2 || segments[segments.length - 1] !== 'version.json') {
+    issues.push(`${field} deve terminar em /version.json`);
+  }
+  if (segments.includes('volumes')) {
+    issues.push(`${field} é relativo à raiz volumes/ e não declara o segmento volumes`);
+  }
+  if (manifest.install?.dev === undefined) {
+    issues.push(`${field} exige install.dev`);
+  }
+
+  let parent: ProductFile | null = null;
+  for (const file of manifest.files ?? []) {
+    if (file.environments !== undefined && !file.environments.includes('dev')) continue;
+    const targetSegments = normalize(file.target).split(sep);
+    if (targetSegments.length >= segments.length) continue;
+    if (!targetSegments.every((segment, index) => segments[index] === segment)) continue;
+    parent = file;
+    break;
+  }
+  if (parent === null) {
+    issues.push(`${field} deve ficar dentro de um files[].target aplicável a DEV`);
+    return;
+  }
+
+  for (const file of manifest.files ?? []) {
+    const targetSegments = normalize(file.target).split(sep);
+    if (targetSegments.length <= segments.length) continue;
+    if (segments.every((segment, index) => targetSegments[index] === segment)) {
+      issues.push(`${field} não pode ser ancestral de files[].target ${file.target}`);
+    }
+  }
+
+  if (repoDir !== undefined) {
+    try {
+      if (!statSync(resolve(repoDir, parent.source)).isDirectory()) {
+        issues.push(`${field} exige que a origem correspondente em files[] seja árvore (diretório)`);
+      }
+    } catch {
+      // checkRepoPath já reportou origem ausente ou ilegível.
+    }
+  }
+}
+
 function checkTargetRef(value: string | undefined, field: string, issues: string[]): void {
   if (value === undefined) return;
   if (!LOGICAL.test(value) || IPV4.test(value) || value.includes('/') || value.includes('@')) {
@@ -179,6 +246,10 @@ export function validateProductManifest(raw: unknown, options: ProductValidation
         issues.push(`files[${index}].environments duplicado`);
       }
     }
+  }
+
+  if (manifest.publicIdentity !== undefined) {
+    checkPublicIdentity(manifest, repoDir, issues);
   }
 
   const names = new Set<string>();

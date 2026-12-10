@@ -39,6 +39,11 @@
         }
       }
     },
+    "publicIdentity": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/version\\.json$",
+      "description": "Caminho relativo à raiz volumes/ do produto onde a publicação DEV projeta a identidade pública mínima. Não é conteúdo distribuído por files/."
+    },
     "install": {
       "type": "object",
       "additionalProperties": false,
