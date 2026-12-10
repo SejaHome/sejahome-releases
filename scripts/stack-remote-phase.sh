@@ -471,11 +471,11 @@ if [ "$phase" = apply ]; then
     RELEASE_STACK_COMPOSE_DIR="${12}" RELEASE_STACK_BACKUP_DIR="${13}"
   unset RELEASE_STACK_COLLECT
   if [ -n "${13:-}" ]; then
-    case "$13" in
+    case "${13}" in
       /usr/share/sejahome/tmp/ia/*) ;;
       *) echo 'stack-remote-phase: backup-dir fora de tmp/ia' >&2; exit 64 ;;
     esac
-    if ! mkdir -p -- "$13" || ! chmod 700 -- "$13"; then
+    if ! mkdir -p -- "${13}" || ! chmod 700 -- "${13}"; then
       echo 'stack-remote-phase: não foi possível preparar o backup-dir' >&2
       exit 64
     fi
