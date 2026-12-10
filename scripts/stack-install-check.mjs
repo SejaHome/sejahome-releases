@@ -1416,16 +1416,30 @@ async function main(env) {
         }
       }
 
-      // 7.5) Publica o Compose verificado no diretório operacional declarado.
+      // 7.5) Publica o Compose verificado no diretório operacional declarado,
+      //      somente para os IDs realmente aplicados e sem seguir symlink.
       if (config.composeDir !== '') {
         try {
-          for (const id of enabledIds(stacks)) {
+          for (const id of applied.applied) {
             const entry = stacks.stacks.find((item) => item.id === id);
-            copyFileSync(join(tree, entry.compose), join(config.composeDir, `${id}.yaml`));
+            if (entry === undefined) {
+              throw Object.assign(new Error(`stack aplicado ausente do manifesto: ${id}`), {
+                code: 'compose-copy-invalid',
+              });
+            }
+            const destination = join(config.composeDir, `${id}.yaml`);
+            if (existsSync(destination)) {
+              const current = lstatSync(destination);
+              if (current.isSymbolicLink() || !current.isFile()) {
+                throw Object.assign(new Error('destino do Compose não é arquivo regular'), {
+                  code: 'compose-copy-invalid',
+                });
+              }
+            }
+            copyFileSync(join(tree, entry.compose), destination);
           }
-        } catch {
-          return incompleteApply(config, stacks, 'compose-copy-failed',
-            { code: 'compose-copy-failed', message: 'falha ao publicar Compose operacional' });
+        } catch (error) {
+          return incompleteApply(config, stacks, 'compose-copy-failed', error);
         }
       }
 
