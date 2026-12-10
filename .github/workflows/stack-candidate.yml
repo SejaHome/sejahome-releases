@@ -31,8 +31,8 @@ on:
     secrets:
       releases-credential:
         description: >-
-          Credencial JSON da identidade operacional do Releases (endpoint,
-          bucket, accessKey, secretKey e region opcional). É repassada apenas
+          Credencial JSON da identidade operacional do Releases (accessKey e
+          secretKey). Endpoint e bucket vêm das variáveis do consumidor. É repassada apenas
           ao step que executa a CLI, pela variável SEJAHOME_RELEASES_CREDENTIAL;
           nunca é entrada, argumento, saída ou log.
         required: true
@@ -288,7 +288,9 @@ jobs:
 
       - name: Preparar e registrar candidato de stack
         env:
-          SEJAHOME_RELEASES_CREDENTIAL: ${{ secrets.releases-credential }}
+          RELEASES_MINIO_KEYS: ${{ secrets.releases-credential }}
+          RELEASES_MINIO_ENDPOINT: ${{ vars.SEJAHOME_RELEASES_MINIO_ENDPOINT }}
+          RELEASES_MINIO_BUCKET: ${{ vars.SEJAHOME_RELEASES_MINIO_BUCKET }}
         run: |
           set -euo pipefail
           fail() {
@@ -296,8 +298,17 @@ jobs:
             exit 1
           }
 
-          [ -n "${SEJAHOME_RELEASES_CREDENTIAL:-}" ] \
-            || fail 'secret releases-credential ausente: a credencial JSON é obrigatória'
+          [ -n "${RELEASES_MINIO_KEYS:-}" ] || fail 'secret releases-credential ausente'
+          [[ "${RELEASES_MINIO_ENDPOINT:-}" =~ ^https?://[A-Za-z0-9.:-]+$ ]] \
+            || fail 'endpoint MinIO ausente ou inválido'
+          [[ "${RELEASES_MINIO_BUCKET:-}" =~ ^[a-z0-9][a-z0-9-]+$ ]] \
+            || fail 'bucket MinIO ausente ou inválido'
+          SEJAHOME_RELEASES_CREDENTIAL=$(jq -ec --arg endpoint "$RELEASES_MINIO_ENDPOINT" \
+            --arg bucket "$RELEASES_MINIO_BUCKET" \
+            '{endpoint:$endpoint,bucket:$bucket,accessKey,secretKey}' \
+            <<<"$RELEASES_MINIO_KEYS" 2>/dev/null) || fail 'credencial JSON inválida'
+          export SEJAHOME_RELEASES_CREDENTIAL
+          unset RELEASES_MINIO_KEYS
           [ -n "${GITHUB_WORKSPACE:-}" ] || fail 'GITHUB_WORKSPACE ausente'
           platform="$GITHUB_WORKSPACE/.release-platform"
           [ -x "$platform/node_modules/.bin/tsx" ] \
