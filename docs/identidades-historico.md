@@ -9,7 +9,7 @@
 
 ## 1. Objetivo e limites
 
-Definir a autorização operacional mínima para as identidades que gravam o
+Definir a autorização operacional mínima para a identidade que grava o
 histórico oficial de release e indicar, separadamente, o que pertence a uma
 futura identidade de publicação de artefatos/Registry.
 
@@ -53,18 +53,17 @@ Consequência direta: a policy não deve conceder `s3:ListBucket`,
 `s3:DeleteObject` nem ações de administração de bucket. Se o código mudar, esta
 proposta precisa ser reavaliada.
 
-## 3. Identidades propostas
+## 3. Identidade proposta
 
-Duas identidades de histórico, uma por ambiente, com credenciais e contexto de
-execução distintos:
+Uma única identidade operacional MinIO para o histórico atende tanto o fluxo
+automático quanto o uso manual autorizado, sem separação por fase:
 
 | Identidade | Uso | Ações mínimas | Recurso | Segredo |
 | --- | --- | --- | --- | --- |
-| `releases-historico-qa` | job de QA (candidate) | `s3:GetObject`, `s3:PutObject` | `arn:aws:s3:::<bucket>/releases-v1/<produto>/*` | secret do ambiente QA |
-| `releases-historico-main` | job de MAIN (promoção) | `s3:GetObject`, `s3:PutObject` | idem | secret do ambiente MAIN, com proteção/revisores |
+| `releases-historico` | fluxo automático e uso manual autorizado | `s3:GetObject`, `s3:PutObject` | `arn:aws:s3:::<bucket>/releases-v1/<produto>/*` | segredo único da identidade |
 | `releases-artefatos` (futura, condicional) | publicação de artefatos/Registry | **não definido** | **não definido** | separado; nunca reutilizar o do histórico |
 
-Policy mínima (idêntica para QA e MAIN, ver justificativa abaixo):
+Policy mínima (a mesma para o fluxo e para o uso manual autorizado):
 
 ```json
 {
@@ -82,15 +81,15 @@ Policy mínima (idêntica para QA e MAIN, ver justificativa abaixo):
 Sem `s3:ListBucket` e sem `s3:DeleteObject`. O nome do bucket, o endpoint e o
 produto devem vir do inventário autorizado, não deste documento.
 
-**Por que QA e MAIN têm a mesma policy:** o fluxo atual usa um único
-`HistoryStore` e uma única cadeia por produto (`src/release-flow.ts:41-43`).
-O QA grava o candidate e avança o head; o MAIN lê a cadeia inteira
-(`verify`) e grava o final no mesmo prefixo (`release-flow.ts:59-90`). As duas
-identidades, portanto, precisam das mesmas operações nas mesmas chaves. A
-separação é de credencial, auditoria, rotação e ambiente do GitHub — não de
-privilégio IAM.
+**Por que uma única identidade:** o fluxo atual usa um único `HistoryStore` e
+uma única cadeia por produto (`src/release-flow.ts:41-43`). O fluxo grava o
+candidate e avança o head; a promoção lê a cadeia inteira (`verify`) e grava o
+final no mesmo prefixo (`release-flow.ts:59-90`). O uso manual autorizado opera
+nas mesmas chaves e precisa das mesmas operações. Não há bucket por fase nem
+privilégio IAM distinto entre fluxo e uso manual; a autorização do uso manual é
+uma solicitação explícita do usuário ligada ao candidato exato.
 
-**Pré-requisitos do servidor** (valem para as duas identidades):
+**Pré-requisitos do servidor** (valem para a identidade do histórico):
 
 - `GET` em chave inexistente retorna `404`, não `403`.
 - `PUT` honra `If-None-Match`/`If-Match` e retorna `412` quando a pré-condição
@@ -111,29 +110,22 @@ privilégio IAM.
 | Imutabilidade do registro | código nunca reescreve; corrida é rejeitada pelo servidor | Não |
 | Conteúdo válido (schema, digest, cadeia, produto) | validação em `history.ts` | Não |
 | Só `candidate-published` em QA e `final-published` em MAIN | `ReleaseFlow.candidate` e `ReleaseFlow.promote`; a credencial não distingue `kind` | Não |
-| Autorização de promoção (PR/review) | fato externo conferido pelo chamador (`promotion.ts:3-6`); a biblioteca confia no chamador | Não |
+| Autorização da promoção | solicitação explícita do usuário ligada ao candidato exato, conferida pelo chamador (`promotion.ts:3-6`); sem gate adicional no GitHub | Não |
 
 Ponto crítico: uma credencial válida pode chamar `HistoryStore.commit` e gravar
 qualquer `kind` permitido. A policy não separa "quem publica candidate" de "quem
-publica final". Essa barreira só existe no workflow (job e ambiente protegido) e
-na disciplina de código. Ela **não** deve ser descrita como garantia IAM.
+publica final". Essa barreira existe no workflow e na disciplina de código, e a
+promoção depende de solicitação explícita do usuário ligada ao candidato exato,
+sem gate adicional no GitHub. Ela **não** deve ser descrita como garantia IAM.
 
-## 5. Separação QA/MAIN: decisão pendente
+## 5. Separação QA/MAIN: decisão autorizada
 
-Há duas opções, e o código atual só suporta a primeira:
-
-1. **Cadeia única por produto, credenciais separadas** (compatível com o código):
-   mesmo bucket/prefixo; QA e MAIN usam segredos distintos, em ambientes
-   distintos do GitHub, com revisores em MAIN. O isolamento é operacional, não
-   físico.
-2. **Buckets separados por ambiente** (exige mudança de código): o MAIN teria de
-   ler o candidate do bucket de QA e gravar no seu. Hoje `ReleaseFlow` recebe um
-   único `HistoryStore`; apontar MAIN para outro bucket faz `promote` não
-   encontrar o candidate. Se essa isolação física for obrigatória, o código
-   precisa de desenho e autorização próprios.
-
-Não misture as opções silenciosamente. A escolha precisa ser registrada antes de
-criar as identidades.
+A decisão autorizada é uma cadeia única por produto, sem buckets por fase:
+mesmo bucket e prefixo, com a única identidade operacional MinIO cobrindo o
+fluxo e o uso manual autorizado. O isolamento entre QA e MAIN é operacional,
+não físico. A promoção lê o candidate e grava o final no mesmo prefixo; um
+bucket separado por ambiente faria `promote` não encontrar o candidate e
+exigiria desenho e autorização próprios.
 
 ## 6. Registro/artefatos
 
@@ -157,19 +149,19 @@ aqui; dependem do contrato de publicação ainda inexistente.
    Validar no servidor escolhido. Não conceder `ListBucket` por antecipação.
 3. **Suporte a escrita condicional**: validar `If-None-Match`/`If-Match` e
    `412` no servidor/versão. Sem isso o CAS não funciona.
-4. **Separação física QA/MAIN**: exige mudança de código (seção 5).
-5. **Credenciais estáticas**: o transporte só aceita `accessKey`/`secretKey`;
+4. **Credenciais estáticas**: o transporte só aceita `accessKey`/`secretKey`;
    não há OIDC/STS. Credencial temporária exigiria alteração de código.
-6. **Sem `delete`**: registro órfão de tentativa interrompida permanece. Coleta
+5. **Sem `delete`**: registro órfão de tentativa interrompida permanece. Coleta
    ou retenção exigiria permissão e procedimento não previstos.
-7. **Integração de CI**: nenhum workflow consome o histórico hoje; falta definir
+6. **Integração de CI**: nenhum workflow consome o histórico hoje; falta definir
    job, ambiente e entrega de segredo.
-8. **Proteção da promoção**: MAIN depende de ambiente protegido/revisores no
-   GitHub; IAM não substitui essa aprovação.
-9. **Versionamento/object lock do bucket**: não são exigidos pelo código e não
+7. **Autorização da promoção**: depende de solicitação explícita do usuário
+   ligada ao candidato exato; não há gate adicional no GitHub e IAM não
+   substitui essa autorização.
+8. **Versionamento/object lock do bucket**: não são exigidos pelo código e não
    devem ser apresentados como garantia existente.
-10. **Publicação de artefatos/Registry**: contrato e identidade ainda não
-    existem (seção 6).
+9. **Publicação de artefatos/Registry**: contrato e identidade ainda não
+   existem (seção 6).
 
 ## 8. O que esta proposta não faz
 
