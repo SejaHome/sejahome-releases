@@ -256,8 +256,8 @@ par opt-in de lock descrito acima:
 | Nome | Obrigatório | Padrão | Papel |
 | --- | --- | --- | --- |
 | `environment` | sim | - | `qa`, `production` ou `test` (só fixture). |
-| `manifest` | sim | - | `release.yaml` relativo ao checkout do chamador. |
-| `stacks` | sim | - | `release/stacks.yaml` relativo ao checkout. |
+| `manifest` | sim | - | `release.yaml` relativo ao checkout ou absoluto fora do workspace (manifesto gerado pela publicação). |
+| `stacks` | sim | - | `release/stacks.yaml` relativo ao checkout ou absoluto fora do workspace (registro gerado pela publicação). |
 | `version` | sim | - | Versão do release; conferida com o manifesto. |
 | `expected-digest` | sim | - | Digest `sha256:` único e esperado. |
 | `bundle` | sim | - | Arquivo bundle absoluto no runner 6090, fora do workspace; o sha256 do arquivo é o digest conferido. |
@@ -278,6 +278,13 @@ aceito em `apply`; em `check` precisa vir vazio. `platform-ref` não tem padrão
 canônico do destino e adquire o lock no 6090; nesta revisão a entrada `lock`
 legada permanece intacta e o lock persistente é opt-in.
 
+`manifest` e `stacks` aceitam caminho absoluto como exceção operacional: o
+registro gerado pela publicação fica fora do workspace do chamador e não
+precisa ser commitado. Nesse caso o arquivo precisa ser regular, legível, não
+symlink e fora do workspace; caminho relativo mantém a resolução no checkout.
+O manifesto gerado não substitui o manifesto do produto: `distribution.yaml`
+continua versionado e o conteúdo autoritativo do bundle não muda.
+
 Saídas, preenchidas somente com resultado válido e `ok: true`: `status` (`ok`),
 `version`, `digest`, `mode`, `stacks`, `enabled`, `publications` (quantidade de
 portas de host conferidas; `0` sem publicação) e `catalog` (caminho escrito ou
@@ -291,7 +298,8 @@ host:
 1. `environment`, `mode` e o JSON de `runs-on`. Fora de `test`, o runner
    hospedado padrão é recusado; o destino é um alvo declarado.
 2. `platform-ref` como SHA completo; o checkout da plataforma no mesmo commit;
-   `manifest` e `stacks` presentes no checkout, sem symlink.
+   `manifest` e `stacks` presentes e legíveis, sem symlink; caminhos absolutos
+   precisam ficar fora do workspace, enquanto relativos continuam no checkout.
 3. Manifesto válido e versão igual a `version`; um único digest distinto em
    `artifacts[].digest`, igual a `expected-digest`.
 4. `bundle` absoluto, fora do workspace, arquivo regular e legível; o sha256 do

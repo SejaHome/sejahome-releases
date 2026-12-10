@@ -8,11 +8,17 @@ on:
         required: true
         type: string
       manifest:
-        description: release.yaml relativo ao checkout do chamador.
+        description: >-
+          release.yaml do chamador: caminho relativo ao checkout ou absoluto
+          fora do workspace (ex.: manifesto gerado pela publicação, não
+          versionado). O conteúdo continua sendo o manifesto de release.
         required: true
         type: string
       stacks:
-        description: release/stacks.yaml declarado pelo chamador; o conteúdo autoritativo vem do bundle.
+        description: >-
+          release/stacks.yaml declarado pelo chamador: caminho relativo ao
+          checkout ou absoluto fora do workspace (ex.: registro gerado pela
+          publicação). O conteúdo autoritativo continua vindo do bundle.
         required: true
         type: string
       version:
@@ -310,12 +316,36 @@ jobs:
           [[ "$TARGET_REF" =~ ^[A-Za-z0-9._/-]+$ ]] \
             || fail 'target-ref contém caractere não permitido'
 
-          relative_safe "$INPUT_MANIFEST" 'manifest'
-          relative_safe "$INPUT_STACKS" 'stacks'
-          manifest_path="$workspace/$INPUT_MANIFEST"
-          [ -f "$manifest_path" ] || fail "manifesto ausente: $INPUT_MANIFEST"
-          [ -r "$manifest_path" ] || fail "manifesto ilegível: $INPUT_MANIFEST"
-          [ ! -L "$manifest_path" ] || fail 'manifesto não pode ser symlink'
+          # Entradas de manifesto/stacks: caminho relativo continua resolvido no
+          # checkout do chamador; caminho absoluto é aceito apenas como arquivo
+          # regular, legível, sem symlink e fora do workspace (ex.: manifesto
+          # gerado pela publicação, que não precisa ser versionado).
+          if [[ "$INPUT_MANIFEST" == /* ]]; then
+            absolute_path 'manifest' "$INPUT_MANIFEST"
+            outside_workspace 'manifest' "$INPUT_MANIFEST"
+            [ ! -L "$INPUT_MANIFEST" ] || fail 'manifesto não pode ser symlink'
+            [ -f "$INPUT_MANIFEST" ] \
+              || fail "manifesto precisa ser arquivo regular: $INPUT_MANIFEST"
+            [ -r "$INPUT_MANIFEST" ] || fail "manifesto ilegível: $INPUT_MANIFEST"
+            manifest_path=$INPUT_MANIFEST
+          else
+            relative_safe "$INPUT_MANIFEST" 'manifest'
+            manifest_path="$workspace/$INPUT_MANIFEST"
+            [ -f "$manifest_path" ] || fail "manifesto ausente: $INPUT_MANIFEST"
+            [ -r "$manifest_path" ] || fail "manifesto ilegível: $INPUT_MANIFEST"
+            [ ! -L "$manifest_path" ] || fail 'manifesto não pode ser symlink'
+          fi
+
+          if [[ "$INPUT_STACKS" == /* ]]; then
+            absolute_path 'stacks' "$INPUT_STACKS"
+            outside_workspace 'stacks' "$INPUT_STACKS"
+            [ ! -L "$INPUT_STACKS" ] || fail 'stacks não pode ser symlink'
+            [ -f "$INPUT_STACKS" ] \
+              || fail "stacks precisa ser arquivo regular: $INPUT_STACKS"
+            [ -r "$INPUT_STACKS" ] || fail "stacks ilegível: $INPUT_STACKS"
+          else
+            relative_safe "$INPUT_STACKS" 'stacks'
+          fi
 
           absolute_path 'bundle' "$BUNDLE_PATH"
           outside_workspace 'bundle' "$BUNDLE_PATH"
