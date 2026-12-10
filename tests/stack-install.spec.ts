@@ -651,6 +651,41 @@ test('standard mantém o lock persistente do runner durante o check e libera ao 
   assert.equal(existsSync(fixture.lock), false, 'o flock legado nunca deve ser usado');
 });
 
+for (const applyState of ['running', 'exited'] as const) {
+  test(`standard apply QA só grava metadado após verify (${applyState})`, (t) => {
+    const fixture = makeFixture(t, {
+      localEnv: true, applyState, compose: { services: { web: {} } }, destination: [],
+    });
+    const parent = join(fixture.dir, 'installed');
+    const configRoot = join(fixture.dir, 'config');
+    const catalog = join(fixture.dir, 'stacks.yaml');
+    const neighbor = 'stacks:\n  - id: beta\n    compose: /fixture/beta.yaml\n    enabled: false\n';
+    mkdirSync(parent, { mode: 0o700 });
+    mkdirSync(configRoot);
+    writeFileSync(join(configRoot, 'app.env'), 'COMPOSE_PROFILES=extra\n');
+    writeFileSync(catalog, neighbor);
+    const result = runStandard(fixture, makeStandardLock(fixture), {
+      RELEASE_MODE: 'apply', RELEASE_STACK_PARENT: parent,
+      RELEASE_STACK_CATALOG: catalog, RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+      RELEASE_STACK_CONFIG_ROOT: configRoot, RELEASE_STACK_ENVIRONMENT: 'qa',
+    });
+    const metadata = join(configRoot, 'version.json');
+    assert.equal(result.status, applyState === 'running' ? 0 : 1, result.stderr);
+    assert.match(readFileSync(fixture.composeLog, 'utf8'), /\bup\n[\s\S]*\bps\n/);
+    if (applyState === 'running') {
+      const installed = JSON.parse(readFileSync(metadata, 'utf8'));
+      assert.equal(installed.environment, 'qa');
+      assert.equal(installed.version, '2026.11.04-rc01');
+      assert.match(installed.commit, /^[a-f0-9]{40}$/);
+      assert.ok(installed.artifacts.some((item: { digest: string }) => item.digest === fixture.digest));
+    } else {
+      assert.equal(readResult(fixture.result).ok, false);
+      assert.equal(existsSync(metadata), false);
+      assert.equal(readFileSync(catalog, 'utf8'), neighbor);
+    }
+  });
+}
+
 test('lock ocupado retorna 75 sem renderizar nem gravar resultado', async (t) => {
   const fixture = makeFixture(t, {
     compose: {

@@ -26,6 +26,13 @@
  *      estado final com `verifyStackTargets` e só então grava o catálogo com o
  *      plano calculado, de forma atômica.
  *
+ * Em `apply` standard com `RELEASE_STACK_ENVIRONMENT=qa|prod`, a identidade
+ * instalada (versão canônica, commit e digests do manifesto) e o alvo
+ * `config-root/version.json` são construídos e validados antes de parar
+ * serviço ou fazer backup; a gravação atômica ocorre só depois da verificação
+ * local e do Compose, antes do catálogo. Sem ambiente declarado nada muda e o
+ * modo recibo, que não verifica localmente, não grava o metadado.
+ *
  * Opção interna opt-in: quando `RELEASE_STACK_RECEIPT_DIR` é um diretório
  * absoluto em `apply`, o staging privado e a ausência de recibo são validados
  * antes de qualquer `up`; depois de `applyStackTargets` o recibo é gravado em
@@ -81,6 +88,15 @@ class DependencyError extends Error {
   constructor(message) {
     super(message);
     this.name = 'DependencyError';
+  }
+}
+
+/** Falha controlada do metadado instalado, com código estável no resultado. */
+class MetadataError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'MetadataError';
+    this.code = code;
   }
 }
 
@@ -222,6 +238,39 @@ function readConfig(env) {
   const receiptDir = env.RELEASE_STACK_RECEIPT_DIR ?? '';
   const backupDir = env.RELEASE_STACK_BACKUP_DIR ?? '';
   const composeDir = env.RELEASE_STACK_COMPOSE_DIR ?? '';
+  const metadataEnvironment = env.RELEASE_STACK_ENVIRONMENT ?? '';
+
+  if (mode === 'check' && metadataEnvironment !== '') {
+    throw new UsageError('RELEASE_STACK_ENVIRONMENT só é aceito em mode=apply');
+  }
+  if (mode === 'apply' && metadataEnvironment !== '') {
+    if (metadataEnvironment === 'dev') {
+      throw new UsageError(
+        'environment dev não recebe identidade oficial no instalador: a referência DEV é sincronizada pelo Releases',
+      );
+    }
+    if (metadataEnvironment !== 'qa' && metadataEnvironment !== 'prod') {
+      throw new UsageError('RELEASE_STACK_ENVIRONMENT inválido: use qa ou prod');
+    }
+    // Sem o lock persistente comprovado, o metadado não é gravado.
+    if (
+      env._STACK_INSTALL_STANDARD !== '1' ||
+      (env.RELEASE_LOCK_ROOT ?? '') === '' ||
+      (env.RELEASE_LOCK_RECEIPT ?? '') === ''
+    ) {
+      throw new UsageError(
+        'RELEASE_STACK_ENVIRONMENT exige o lock persistente standard (RELEASE_LOCK_ROOT, RELEASE_LOCK_RECEIPT, _STACK_INSTALL_STANDARD)',
+      );
+    }
+    if ((env.RELEASE_STACK_CONFIG_ROOT ?? '') === '') {
+      throw new UsageError(
+        'RELEASE_STACK_CONFIG_ROOT é obrigatório para gravar version.json em data/<repo>/config',
+      );
+    }
+    if (!isAbsolute(env.RELEASE_STACK_CONFIG_ROOT ?? '')) {
+      throw new UsageError('RELEASE_STACK_CONFIG_ROOT precisa ser absoluto para o metadado');
+    }
+  }
 
   if (mode === 'check') {
     if (catalog !== '') {
@@ -293,6 +342,7 @@ function readConfig(env) {
     receiptDir: mode === 'apply' ? receiptDir : '',
     backupDir: mode === 'apply' ? backupDir : '',
     composeDir: mode === 'apply' ? composeDir : '',
+    metadataEnvironment: mode === 'apply' ? metadataEnvironment : '',
     assignedIds: mode === 'apply' ? parseAssignedIds(assignedRaw) : Object.freeze([]),
     compose:
       env.RELEASE_STACK_COMPOSE === undefined || env.RELEASE_STACK_COMPOSE === ''
@@ -316,8 +366,10 @@ async function loadApis() {
   let verify;
   let catalog;
   let receipt;
+  let version;
+  let installedVersion;
   try {
-    [manifest, product, preflight, render, apply, verify, catalog, receipt] = await Promise.all([
+    [manifest, product, preflight, render, apply, verify, catalog, receipt, version, installedVersion] = await Promise.all([
       import('../dist/src/manifest.js'),
       import('../dist/src/stack-product.js'),
       import('../dist/cli/stack-preflight.js'),
@@ -326,6 +378,8 @@ async function loadApis() {
       import('./stack-target-verify.mjs'),
       import('./stack-target-catalog.mjs'),
       import('./stack-target-receipt.mjs'),
+      import('../dist/src/version.js'),
+      import('../dist/src/installed-version.js'),
     ]);
   } catch {
     throw new DependencyError('módulos dist ou helpers indisponíveis; execute pnpm build');
@@ -344,6 +398,11 @@ async function loadApis() {
     writeStackCatalogAtomic: catalog.writeStackCatalogAtomic,
     readReceipt: receipt.readReceipt,
     writeAppliedReceipt: receipt.writeAppliedReceipt,
+    parseVersion: version.parseVersion,
+    formatVersion: version.formatVersion,
+    readInstalledVersion: installedVersion.readInstalledVersion,
+    validateInstalledVersion: installedVersion.validateInstalledVersion,
+    writeInstalledVersion: installedVersion.writeInstalledVersion,
   };
   for (const [name, value] of Object.entries(functions)) {
     if (typeof value !== 'function') {
@@ -637,6 +696,110 @@ function buildCatalogEntries(stacks, tree, ids, plan, composeDir) {
   return entries;
 }
 
+/**
+ * Identidade instalada do apply standard QA/PROD. A versão canônica deriva da
+ * versão oficial do manifesto e o ambiente declarado só escolhe o formato;
+ * nenhum texto de ambiente autentica o alvo — a posse é provada pelo shell sob
+ * o lock. Sem ambiente declarado o metadado não existe e o fluxo legado segue
+ * intocado.
+ *
+ * @param {Awaited<ReturnType<typeof loadApis>>} api
+ * @param {ReturnType<typeof readConfig>} config
+ * @param {{ version: string, commit: string, artifacts: readonly { name: string, digest: string }[] }} release
+ */
+function buildInstalledVersion(api, config, release) {
+  const environment = config.metadataEnvironment;
+  if (environment === '') return null;
+
+  let canonical;
+  try {
+    canonical = api.formatVersion(
+      api.parseVersion(release.version),
+      environment === 'qa' ? 'strict' : 'final',
+    );
+  } catch {
+    throw new MetadataError(
+      'metadata-version-invalid',
+      `versão ${release.version} não é ${environment === 'qa' ? 'candidate' : 'final'} publicável`,
+    );
+  }
+
+  let metadata;
+  try {
+    metadata = api.validateInstalledVersion(
+      {
+        schema: 1,
+        environment,
+        version: canonical,
+        commit: release.commit,
+        artifacts: release.artifacts.map(({ name, digest }) => ({ name, digest })),
+      },
+      { label: 'metadado instalado' },
+    );
+  } catch {
+    throw new MetadataError('metadata-invalid', 'metadado de versão instalada inválido no manifesto');
+  }
+  return metadata;
+}
+
+/**
+ * Alvo aprovado do metadado: `version.json` diretamente no config-root real.
+ * O root precisa existir como diretório; um `version.json` anterior só é
+ * aceito se for metadado válido do mesmo ambiente. Symlink de destino é
+ * recusado e nada é criado aqui.
+ *
+ * @param {Awaited<ReturnType<typeof loadApis>>} api
+ * @param {ReturnType<typeof readConfig>} config
+ */
+function installedVersionTarget(api, config) {
+  const root = config.configRoot;
+  if (typeof root !== 'string' || !isAbsolute(root)) {
+    throw new MetadataError('metadata-root-invalid', 'config-root do metadado precisa ser absoluto');
+  }
+
+  let real;
+  try {
+    real = realpathSync(root);
+  } catch {
+    throw new MetadataError('metadata-root-invalid', 'config-root do metadado não existe');
+  }
+  if (!lstatSync(real).isDirectory()) {
+    throw new MetadataError('metadata-root-invalid', 'config-root do metadado não é diretório');
+  }
+  try {
+    accessSync(real, fsConstants.W_OK);
+  } catch {
+    throw new MetadataError('metadata-root-invalid', 'config-root do metadado não é gravável');
+  }
+
+  const target = join(real, 'version.json');
+  if (!existsSync(target)) return target;
+
+  let info;
+  try {
+    info = lstatSync(target);
+  } catch {
+    throw new MetadataError('metadata-target-invalid', 'version.json existente não pôde ser inspecionado');
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new MetadataError('metadata-target-invalid', 'version.json existente não é arquivo regular');
+  }
+
+  let previous;
+  try {
+    previous = api.readInstalledVersion(target);
+  } catch {
+    throw new MetadataError('metadata-target-invalid', 'version.json existente não é metadado válido');
+  }
+  if (previous.environment !== config.metadataEnvironment) {
+    throw new MetadataError(
+      'metadata-target-mismatch',
+      'version.json existente pertence a outro ambiente',
+    );
+  }
+  return target;
+}
+
 /** Comparação estrutural em memória, sem logar o conteúdo. */
 function stableJson(value) {
   return JSON.stringify(value);
@@ -876,6 +1039,22 @@ async function main(env) {
         return refusePreUp('catalog-read-failed', 'não foi possível ler o catálogo anterior');
       }
       const associations = validatedAssociations(stacks, previous.text, config.assignedIds);
+
+      // Metadado QA/PROD: versão canônica, commit/digests do manifesto e alvo
+      // aprovado são construídos e validados antes de parar serviço ou fazer
+      // backup. Nada é gravado aqui.
+      let installedMetadata = null;
+      let installedVersionPath = '';
+      try {
+        installedMetadata = buildInstalledVersion(api, config, release);
+        if (installedMetadata !== null) {
+          installedVersionPath = installedVersionTarget(api, config);
+        }
+      } catch (error) {
+        const safe = safeError(error, 'metadata-invalid', 'metadado de versão instalada recusado');
+        return refusePreUp(safe.code, safe.message);
+      }
+
       if (associations.length > 0) {
         if (config.composeDir === '') {
           return refusePreUp('compose-dir-required', 'atualização exige compose-dir operacional');
@@ -1019,6 +1198,17 @@ async function main(env) {
         } catch {
           return incompleteApply(config, stacks, 'compose-copy-failed',
             { code: 'compose-copy-failed', message: 'falha ao publicar Compose operacional' });
+        }
+      }
+
+      // 6.6) Metadado da versão instalada: atômico e somente depois da
+      //      verificação local e do Compose, antes do catálogo. O modo recibo
+      //      retorna acima, sem verificação local, e por isso não grava aqui.
+      if (installedMetadata !== null) {
+        try {
+          api.writeInstalledVersion(installedVersionPath, installedMetadata);
+        } catch (error) {
+          return incompleteApply(config, stacks, 'metadata-write-failed', error);
         }
       }
 
