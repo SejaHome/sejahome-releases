@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -261,8 +262,9 @@ function setupProductFiles(
   readonly composeDir: string;
   readonly configRoot: string;
   readonly manifest: string;
+  readonly log: string;
 } {
-  const { dir, tree, receiptDir, compose } = setup(t, {
+  const { dir, tree, receiptDir, compose, log } = setup(t, {
     files: [{ source: 'assets/config.yml', target: 'app/config.yml' }],
   });
   mkdirSync(join(tree, 'assets'), { recursive: true });
@@ -280,6 +282,7 @@ function setupProductFiles(
     composeDir,
     configRoot,
     manifest: writeReleaseFixture(dir),
+    log,
   };
 }
 
@@ -344,6 +347,66 @@ test('arquivo declarado divergente mantém o recibo em applied', async (t) => {
   assert.equal(failure.code, 'verify-receipt-files-mismatch');
   assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'applied');
   assert.equal(readdirSync(configRoot).includes('version.json'), false);
+});
+
+test('environment sem configRoot é recusado antes de renderizar ou copiar Compose', async (t) => {
+  const { receiptDir, compose, composeDir, manifest, log } = setupProductFiles(t);
+
+  const failure = await rejectionOf(
+    verifyReceiptTargetsForTest({
+      dir: receiptDir,
+      digest: DIGEST,
+      compose,
+      composeDir,
+      environment: 'qa',
+      manifest,
+    }),
+  );
+
+  assert.equal(failure.code, 'verify-receipt-config-root-required');
+  assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'applied');
+  assert.equal(existsSync(composeDir), false);
+  assert.equal(readInvocations(log).length, 0);
+});
+
+test('environment com configRoot relativo é recusado sem efeito', async (t) => {
+  const { receiptDir, compose, composeDir, manifest, log } = setupProductFiles(t);
+
+  const failure = await rejectionOf(
+    verifyReceiptTargetsForTest({
+      dir: receiptDir,
+      digest: DIGEST,
+      compose,
+      composeDir,
+      environment: 'qa',
+      manifest,
+      configRoot: 'config',
+    }),
+  );
+
+  assert.equal(failure.code, 'verify-receipt-config-root-invalid');
+  assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'applied');
+  assert.equal(existsSync(composeDir), false);
+  assert.equal(readInvocations(log).length, 0);
+});
+
+test('sem environment publica Compose sem exigir configRoot nem manifest', async (t) => {
+  const { tree, receiptDir, compose, composeDir } = setupProductFiles(t);
+
+  const result = await verifyReceiptTargetsForTest({
+    dir: receiptDir,
+    digest: DIGEST,
+    compose,
+    composeDir,
+  });
+
+  assert.equal(result.stage, 'verified');
+  assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'verified');
+  assert.deepEqual(readdirSync(composeDir), ['alpha.yaml']);
+  assert.equal(
+    readFileSync(join(composeDir, 'alpha.yaml'), 'utf8'),
+    readFileSync(join(tree, 'stacks/alpha/compose.yaml'), 'utf8'),
+  );
 });
 
 test('environment sem composeDir é recusado sem avançar o recibo', async (t) => {

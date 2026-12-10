@@ -221,6 +221,7 @@ jobs:
           PARENT_PATH: ${{ inputs.parent }}
           ASSIGNED_IDS: ${{ inputs.assigned-ids }}
           CONFIG_ROOT: ${{ inputs.config-root }}
+          COMPOSE_DIR: ${{ inputs['compose-dir'] }}
           REMOTE_CHECK_HOST: ${{ inputs['target-ssh-host'] }}
           REMOTE_EXPECTED_HOSTNAME: ${{ inputs['target-ssh-expected-hostname'] }}
           CALLER_PRIVATE: ${{ github.event.repository.private }}
@@ -362,6 +363,10 @@ jobs:
               fail "${apply_only,,} só é aceito em mode=apply"
             fi
           done
+
+          if [ "$RELEASE_MODE" = apply ] && [[ "$COMPOSE_DIR" != /* ]]; then
+            fail 'apply exige compose-dir absoluto'
+          fi
 
           if [ -n "$CONFIG_ROOT" ]; then
             absolute_path 'config-root' "$CONFIG_ROOT"

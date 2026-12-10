@@ -30,15 +30,18 @@
  *     `release/stacks.yaml` contra `dirname(composeDir)/volumes/<target>` por
  *     sha256, recusando ausente, symlink ou divergente; extras não são
  *     enumerados nem apagados;
- *   - `environment` (`qa`|`prod`): exige `composeDir`, carrega `manifest`
- *     e grava `version.json` em `configRoot` pelo helper de metadado;
+ *   - `environment` (`qa`|`prod`): exige `composeDir`, `configRoot` absoluto
+ *     e `manifest`, validados em `readOptionalTargets` antes de qualquer
+ *     render, verificação ou cópia; carrega `manifest` e grava `version.json`
+ *     em `configRoot` pelo helper de metadado;
  *   - `manifest` absoluto, arquivo regular sem symlink: exigido para
  *     gravar o metadado.
  *
  * Limites:
  *   - `configRoot` é repassado como opção explícita ao render, preservando o
  *     modo local mesmo quando o valor é `undefined`; manifesto com `env`
- *     declarado exige `configRoot` válido;
+ *     declarado exige `configRoot` válido; sem `environment`, o valor bruto
+ *     recebido continua sendo repassado sem nova validação;
  *   - plano, ambiente, renders, conteúdo de arquivos e stdout/stderr do
  *     Compose não são devolvidos nem registrados; o retorno é apenas o recibo
  *     já em `verified` e os erros usam códigos `verify-receipt-*` sanitizados;
@@ -244,12 +247,17 @@ export async function verifyReceiptTargets(options) {
   const tree = readTrustedTree(receipt.tree);
   const manifest = await readManifest(tree);
 
+  // Sem `environment`, o valor bruto de `configRoot` é repassado ao render como
+  // antes. Com `environment`, já foi exigido absoluto em `readOptionalTargets`.
+  const renderConfigRoot =
+    optional.environment === undefined ? options.configRoot : optional.configRoot;
+
   let rendered;
   try {
     rendered = await renderStackTargetsWithPlan({
       manifest: manifest.value,
       root: tree.path,
-      configRoot: options.configRoot,
+      configRoot: renderConfigRoot,
       compose: options.compose,
       timeoutMs: options.timeoutMs,
       maxOutputBytes: options.maxOutputBytes,
@@ -284,7 +292,7 @@ export async function verifyReceiptTargets(options) {
       composeDir: optional.composeDir,
       environment: optional.environment,
       manifestPath: optional.manifestPath,
-      configRoot: options.configRoot,
+      configRoot: renderConfigRoot,
     });
   } catch (error) {
     assertStable(tree, manifest);
@@ -305,6 +313,7 @@ export async function verifyReceiptTargets(options) {
  *   composeDir: string | undefined,
  *   environment: 'qa' | 'prod' | undefined,
  *   manifestPath: string | undefined,
+ *   configRoot: string | undefined,
  * }>}
  */
 function readOptionalTargets(options) {
@@ -334,7 +343,22 @@ function readOptionalTargets(options) {
   }
   if (manifestPath !== undefined) assertReleaseManifestPath(manifestPath);
 
-  return Object.freeze({ composeDir, environment, manifestPath });
+  let configRoot;
+  if (environment !== undefined) {
+    configRoot = readOptionalAbsolutePath(
+      options.configRoot,
+      'verify-receipt-config-root-invalid',
+      'configRoot precisa ser caminho absoluto quando environment é informado',
+    );
+    if (configRoot === undefined) {
+      fail(
+        'verify-receipt-config-root-required',
+        'environment exige configRoot absoluto para gravar o metadado instalado',
+      );
+    }
+  }
+
+  return Object.freeze({ composeDir, environment, manifestPath, configRoot });
 }
 
 /** @param {unknown} value @param {string} code @param {string} message @returns {string | undefined} */
