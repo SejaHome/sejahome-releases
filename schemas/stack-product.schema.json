@@ -7,6 +7,26 @@
   "required": ["schema", "stacks"],
   "properties": {
     "schema": { "const": 1 },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "target"],
+        "properties": {
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Arquivo ou árvore relativo dentro do artefato."
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Destino relativo à raiz volumes/ do produto."
+          }
+        }
+      }
+    },
     "stacks": {
       "type": "array",
       "items": {

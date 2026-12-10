@@ -13,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -61,6 +61,7 @@ type InstallResult = {
   readonly catalog: string;
   readonly applied?: readonly string[];
   readonly receipt?: string;
+  readonly files?: number;
   readonly verification?: string;
   readonly catalogWrite?: string;
   readonly reason?: string;
@@ -76,6 +77,7 @@ type StandardLock = {
 
 type FixtureOptions = {
   readonly localEnv?: boolean;
+  readonly files?: readonly { readonly source: string; readonly target: string }[];
   readonly applyState?: 'running' | 'exited';
   readonly compose: unknown;
   readonly destination: readonly unknown[];
@@ -140,10 +142,17 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
   mkdirSync(join(bundle, 'stacks', 'alpha'), { recursive: true });
   mkdirSync(bin, { recursive: true });
 
+  const fileEntries = options.files ?? [];
   writeFileSync(
     join(bundle, 'release', 'stacks.yaml'),
     [
       'schema: 1',
+      ...(fileEntries.length === 0
+        ? []
+        : ['files:', ...fileEntries.flatMap((file) => [
+            `  - source: ${file.source}`,
+            `    target: ${file.target}`,
+          ])]),
       'stacks:',
       '  - id: alpha',
       '    compose: stacks/alpha/compose.yaml',
@@ -153,9 +162,23 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
     ].join('\n'),
     'utf8',
   );
+  for (const file of fileEntries) {
+    const source = join(bundle, file.source);
+    if (basename(file.source).includes('.')) {
+      mkdirSync(dirname(source), { recursive: true });
+      writeFileSync(source, `conteúdo ${file.source}\n`, 'utf8');
+    } else {
+      mkdirSync(source, { recursive: true });
+      writeFileSync(join(source, 'index.md'), '# conteúdo\n', 'utf8');
+    }
+  }
   writeFileSync(join(bundle, 'stacks', 'alpha', 'compose.yaml'), 'services:\n  web: {}\n', 'utf8');
   const archive = join(dir, 'bundle.tar');
-  const packed = spawnSync('tar', ['-cf', archive, '-C', bundle, 'release', 'stacks'], { encoding: 'utf8' });
+  const packed = spawnSync(
+    'tar',
+    ['-cf', archive, '-C', bundle, 'release', 'stacks', ...(fileEntries.length === 0 ? [] : ['files'])],
+    { encoding: 'utf8' },
+  );
   assert.equal(packed.status, 0, packed.stderr);
   const digest = `sha256:${createHash('sha256').update(readFileSync(archive)).digest('hex')}`;
   writeFileSync(join(dir, 'release.yaml'), RELEASE_YAML.replaceAll(RELEASE_DIGEST, digest), 'utf8');
@@ -685,6 +708,76 @@ for (const applyState of ['running', 'exited'] as const) {
     }
   });
 }
+
+test('apply publica arquivos declarados e preserva conteúdo local', (t) => {
+  const fixture = makeFixture(t, {
+    applyState: 'running',
+    compose: { services: { web: {} } },
+    destination: [],
+    files: [
+      { source: 'files/docs', target: 'alpha-dev/docs' },
+      { source: 'files/mkdocs.yml', target: 'alpha-dev/mkdocs.yml' },
+    ],
+  });
+  const data = join(fixture.dir, 'data');
+  const configDir = join(data, 'config');
+  const volumes = join(data, 'volumes', 'alpha-dev');
+  const parent = join(fixture.dir, 'installed');
+  const catalog = join(fixture.dir, 'stacks.yaml');
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(volumes, { recursive: true });
+  mkdirSync(parent, { mode: 0o700 });
+  writeFileSync(join(volumes, 'local.txt'), 'local\n', 'utf8');
+  writeFileSync(catalog, 'stacks: []\n', 'utf8');
+
+  const result = runStandard(fixture, makeStandardLock(fixture), {
+    RELEASE_MODE: 'apply',
+    RELEASE_STACK_PARENT: parent,
+    RELEASE_STACK_CATALOG: catalog,
+    RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    RELEASE_STACK_COMPOSE_DIR: configDir,
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(join(volumes, 'docs', 'index.md'), 'utf8'), '# conteúdo\n');
+  assert.match(readFileSync(join(volumes, 'mkdocs.yml'), 'utf8'), /files\/mkdocs.yml/);
+  assert.equal(readFileSync(join(volumes, 'local.txt'), 'utf8'), 'local\n');
+  assert.equal(readResult(fixture.result).files, 2);
+  assert.match(readFileSync(catalog, 'utf8'), /id: alpha/);
+});
+
+test('apply recusa publicar sobre conteúdo existente sem backup', (t) => {
+  const fixture = makeFixture(t, {
+    applyState: 'running',
+    compose: { services: { web: {} } },
+    destination: [],
+    files: [{ source: 'files/docs', target: 'alpha-dev/docs' }],
+  });
+  const data = join(fixture.dir, 'data');
+  const configDir = join(data, 'config');
+  const parent = join(fixture.dir, 'installed');
+  const catalog = join(fixture.dir, 'stacks.yaml');
+  mkdirSync(join(data, 'volumes', 'alpha-dev', 'docs'), { recursive: true });
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(parent, { mode: 0o700 });
+  writeFileSync(join(data, 'volumes', 'alpha-dev', 'docs', 'index.md'), 'antigo\n', 'utf8');
+  writeFileSync(catalog, 'stacks: []\n', 'utf8');
+
+  const result = runStandard(fixture, makeStandardLock(fixture), {
+    RELEASE_MODE: 'apply',
+    RELEASE_STACK_PARENT: parent,
+    RELEASE_STACK_CATALOG: catalog,
+    RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    RELEASE_STACK_COMPOSE_DIR: configDir,
+  });
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(readFileSync(join(data, 'volumes', 'alpha-dev', 'docs', 'index.md'), 'utf8'), 'antigo\n');
+  assert.doesNotMatch(readFileSync(fixture.composeLog, 'utf8'), /(?:^|\n)up\n/, 'nada deve ser aplicado');
+  const payload = readResult(fixture.result);
+  assert.equal(payload.ok, false);
+  assert.ok(payload.blockers?.some((item) => item.code === 'backup-dir-required'));
+});
 
 test('lock ocupado retorna 75 sem renderizar nem gravar resultado', async (t) => {
   const fixture = makeFixture(t, {

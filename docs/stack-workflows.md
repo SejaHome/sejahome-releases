@@ -24,6 +24,11 @@ entrada seguem o catálogo do `stackctl` em `dev` no commit `25c8590`.
 
 ```yaml
 schema: 1
+files:
+  - source: files/mkdocs.yml
+    target: docs-public/mkdocs.yml
+  - source: files/docs
+    target: docs-public/docs
 stacks:
   - id: alpha
     compose: stacks/alpha/compose.yaml
@@ -34,6 +39,11 @@ stacks:
     compose: stacks/beta/compose.yaml
     enabled: false
 ```
+
+`files` é opcional: publica conteúdo declarado em `volumes/<target>` depois do
+apply e antes do recibo, preservando arquivos locais não gerenciados; quando o
+destino já existe, exige `backup-dir`. `source` é o caminho dentro do artefato;
+`target` é relativo à raiz `volumes/` do produto.
 
 | Campo | Obrigatório | Regra |
 | --- | --- | --- |

@@ -22,9 +22,11 @@
  *      (`RELEASE_STACK_ASSIGNED_IDS`) — a prova nunca é inferida do manifesto;
  *   8. renderiza de novo com o mesmo contexto e compara plano e renders; se
  *      divergir, encerra sem aplicar;
- *   9. aplica somente os IDs habilitados com `applyStackTargets`, verifica o
- *      estado final com `verifyStackTargets` e só então grava o catálogo com o
- *      plano calculado, de forma atômica.
+ *   9. aplica somente os IDs habilitados com `applyStackTargets`, publica os
+ *      arquivos declarados em `files` dentro de `volumes/<target>` (preserva o
+ *      que não é gerenciado e exige backup quando o destino já existe),
+ *      verifica o estado final com `verifyStackTargets` e só então grava o
+ *      catálogo com o plano calculado, de forma atômica.
  *
  * Em `apply` standard com `RELEASE_STACK_ENVIRONMENT=qa|prod`, a identidade
  * instalada (versão canônica, commit e digests do manifesto) e o alvo
@@ -56,15 +58,19 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { parseCatalog } from './stack-target-catalog.mjs';
-import { join, dirname, isAbsolute } from 'node:path';
+import { join, dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   accessSync,
+  chmodSync,
   copyFileSync,
+  cpSync,
   constants as fsConstants,
   existsSync,
   lstatSync,
+  mkdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -436,6 +442,76 @@ function validatedAssociations(stacks, catalogText, assignedIds) {
     if (entry === undefined || !entry.enabled || entry.project !== project) return [];
     return [{ stack: id, project, directory: dirname(entry.compose) }];
   });
+}
+
+/**
+ * Publica os arquivos declarados pelo produto em `volumes/<target>`. Só copia
+ * o que foi declarado: arquivos locais não gerenciados e vizinhos são
+ * preservados. Recusa symlink na origem ou no destino para não sair da árvore.
+ *
+ * @param {{ files?: readonly {source: string, target: string}[] }} stacks
+ * @param {string} tree
+ * @param {string} volumesRoot
+ * @returns {number} quantidade de entradas publicadas
+ */
+function publishProductFiles(stacks, tree, volumesRoot) {
+  const files = Array.isArray(stacks.files) ? stacks.files : [];
+  let published = 0;
+  const ensureInside = (root, candidate) => {
+    const resolved = resolve(candidate);
+    if (resolved !== root && !resolved.startsWith(`${root}/`)) {
+      throw Object.assign(new Error('caminho escapa da raiz permitida'), {
+        code: 'files-path-escape',
+      });
+    }
+    return resolved;
+  };
+  const assertTree = (path) => {
+    const info = lstatSync(path);
+    if (info.isSymbolicLink()) {
+      throw Object.assign(new Error('symlink não é aceito na publicação'), {
+        code: 'files-symlink-refused',
+      });
+    }
+    if (info.isDirectory()) {
+      for (const entry of readdirSync(path)) assertTree(join(path, entry));
+      return;
+    }
+    if (!info.isFile()) {
+      throw Object.assign(new Error('tipo de arquivo não aceito na publicação'), {
+        code: 'files-type-refused',
+      });
+    }
+  };
+  for (const file of files) {
+    const source = ensureInside(tree, join(tree, file.source));
+    const target = ensureInside(volumesRoot, join(volumesRoot, file.target));
+    assertTree(source);
+    if (existsSync(target)) {
+      const existing = lstatSync(target);
+      if (existing.isSymbolicLink()) {
+        throw Object.assign(new Error('destino symlink não é aceito'), {
+          code: 'files-symlink-refused',
+        });
+      }
+    }
+    if (lstatSync(source).isDirectory()) {
+      mkdirSync(target, { recursive: true });
+      cpSync(source, target, { recursive: true, force: true, preserveTimestamps: true });
+    } else {
+      mkdirSync(dirname(target), { recursive: true });
+      copyFileSync(source, target);
+      chmodSync(target, 0o644);
+    }
+    published += 1;
+  }
+  return published;
+}
+
+/** Indica se algum destino declarado já existe antes do apply. */
+function hasExistingProductFiles(stacks, volumesRoot) {
+  const files = Array.isArray(stacks.files) ? stacks.files : [];
+  return files.some((file) => existsSync(join(volumesRoot, file.target)));
 }
 
 /**
@@ -1055,6 +1131,7 @@ async function main(env) {
         return refusePreUp(safe.code, safe.message);
       }
 
+      let backupTaken = false;
       if (associations.length > 0) {
         if (config.composeDir === '') {
           return refusePreUp('compose-dir-required', 'atualização exige compose-dir operacional');
@@ -1069,6 +1146,37 @@ async function main(env) {
           associations.map(({ project }) => ({ project, directory: volumesRoot })),
         );
         if (!backup.ok) return refusePreUp('backup-failed', backup.message);
+        backupTaken = true;
+      }
+
+      // Publicação de conteúdo: exige diretório operacional de volumes e, se
+      // já existe conteúdo no destino, backup antes do apply mesmo na primeira
+      // associação.
+      const declaredFiles = Array.isArray(stacks.files) ? stacks.files : [];
+      let volumesRoot = '';
+      if (declaredFiles.length > 0) {
+        if (config.composeDir === '') {
+          return refusePreUp('compose-dir-required', 'publicação de conteúdo exige compose-dir');
+        }
+        volumesRoot = join(dirname(config.composeDir), 'volumes');
+        if (!backupTaken && hasExistingProductFiles(stacks, volumesRoot)) {
+          if (config.backupDir === '') {
+            return refusePreUp(
+              'backup-dir-required',
+              'publicação sobre conteúdo existente exige backup-dir',
+            );
+          }
+          const backup = runBackup(
+            config,
+            tree,
+            enabledIds(stacks).map((id) => {
+              const entry = stacks.stacks.find((item) => item.id === id);
+              return { project: entry?.project ?? id, directory: volumesRoot };
+            }),
+          );
+          if (!backup.ok) return refusePreUp('backup-failed', backup.message);
+          backupTaken = true;
+        }
       }
 
       let catalogPlan;
@@ -1142,6 +1250,18 @@ async function main(env) {
         return incompleteApply(config, stacks, 'apply-failed', error);
       }
 
+      // 4.5) Publica o conteúdo declarado em `volumes/` depois do apply e
+      //      antes do recibo/verificação: arquivos não declarados e vizinhos
+      //      são preservados. Falha aqui não grava recibo, catálogo ou sucesso.
+      let publishedFiles = 0;
+      if (volumesRoot !== '') {
+        try {
+          publishedFiles = publishProductFiles(stacks, tree, volumesRoot);
+        } catch (error) {
+          return incompleteApply(config, stacks, 'files-publish-failed', error);
+        }
+      }
+
       // 5) Com recibo habilitado, grava `applied` e encerra com verificação e
       //    catálogo pendentes; verify e escrita do catálogo não são chamados.
       if (receiptDir !== '') {
@@ -1170,6 +1290,7 @@ async function main(env) {
           receipt: 'applied',
           verification: 'pending',
           catalogWrite: 'pending',
+          files: publishedFiles,
         };
         if (!writeResult(config.resultPath, receiptPayload)) return 70;
         return 0;
@@ -1229,6 +1350,7 @@ async function main(env) {
         enabled: enabledIds(stacks),
         publications: final.publications.length,
         catalog: config.catalogPath,
+        files: publishedFiles,
       };
       if (!writeResult(config.resultPath, payload)) return 70;
       return 0;

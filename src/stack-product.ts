@@ -32,8 +32,21 @@ export type StackProductEntry = {
   readonly enabled?: boolean;
 };
 
+export type StackProductFile = {
+  /**
+   * Caminho relativo do arquivo ou árvore dentro do artefato. Árvore é
+   * declarada como diretório e copiada preservando os arquivos locais não
+   * gerenciados.
+   */
+  readonly source: string;
+  /** Destino relativo à raiz `volumes/` do produto, sem `..`. */
+  readonly target: string;
+};
+
 export type StackProductManifest = {
   readonly schema: typeof STACK_PRODUCT_SCHEMA_VERSION;
+  /** Conteúdo publicado em `volumes/` depois do apply e antes do recibo. */
+  readonly files?: readonly StackProductFile[];
   readonly stacks: readonly StackProductEntry[];
 };
 
@@ -124,6 +137,29 @@ export function validateStackProduct(
   const issues: string[] = [];
   const ids = new Set<string>();
   const projects = new Map<string, string>();
+  const targets = new Set<string>();
+
+  for (const [index, file] of (manifest.files ?? []).entries()) {
+    const context = `files[${index}]`;
+    validateArtifactPath(file.source, `${context}.source`, issues);
+    validateArtifactPath(file.target, `${context}.target`, issues);
+    for (const field of ['source', 'target'] as const) {
+      const secret = findSecret(file[field]);
+      if (secret !== null) {
+        issues.push(`${context}.${field} não pode conter segredo (${secret})`);
+      }
+    }
+    for (const other of targets) {
+      if (
+        file.target === other ||
+        file.target.startsWith(`${other}/`) ||
+        other.startsWith(`${file.target}/`)
+      ) {
+        issues.push(`${context}.target sobrepõe ${other}`);
+      }
+    }
+    targets.add(file.target);
+  }
 
   for (const [index, entry] of manifest.stacks.entries()) {
     const context = `stacks[${index}]`;
