@@ -763,6 +763,7 @@ jobs:
           RELEASE_STACK_CONFIG_ROOT: ${{ inputs.config-root }}
           RELEASE_STACK_CATALOG: ${{ inputs.catalog }}
           RELEASE_STACK_ASSIGNED_IDS: ${{ inputs.assigned-ids }}
+          RELEASE_STACK_COMPOSE_DIR: ${{ inputs.compose-dir }}
         run: bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" catalog
 
       - name: Check de stacks pelo instalador comum

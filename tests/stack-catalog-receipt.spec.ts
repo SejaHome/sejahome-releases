@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -38,6 +39,43 @@ const receiptModule = (await import(RECEIPT_URL)) as ReceiptModule;
 const catalogReceiptModule = (await import(CATALOG_RECEIPT_URL)) as CatalogReceiptModule;
 
 const NEIGHBOR = '  - id: beta\n    compose: /fixture/beta.yml\n    enabled: false\n';
+
+const ALPHA_MANIFEST = [
+  'schema: 1',
+  'stacks:',
+  '  - id: alpha',
+  '    compose: stacks/alpha/compose.yaml',
+  '',
+].join('\n');
+
+function setupFixture(): {
+  readonly dir: string;
+  readonly tree: string;
+  readonly receiptDir: string;
+  readonly catalogPath: string;
+} {
+  const dir = mkdtempSync(`${TEMP_ROOT}/stack-catalog-receipt-`);
+  const tree = join(dir, 'tree');
+  mkdirSync(join(tree, 'release'), { recursive: true });
+  mkdirSync(join(tree, 'stacks/alpha'), { recursive: true });
+  writeFileSync(join(tree, 'stacks/alpha/compose.yaml'), 'services: {}\n');
+  writeFileSync(join(tree, 'release/stacks.yaml'), ALPHA_MANIFEST);
+  chmodSync(tree, 0o700);
+
+  const receiptDir = join(dir, 'receipt');
+  mkdirSync(receiptDir, { mode: 0o700 });
+  receiptModule.writeAppliedReceipt({
+    dir: receiptDir,
+    digest: DIGEST,
+    tree,
+    applied: ['alpha'],
+  });
+  receiptModule.markReceiptVerified({ dir: receiptDir, verified: ['alpha'] });
+
+  const catalogPath = join(dir, 'stacks.yaml');
+  writeFileSync(catalogPath, 'stacks:\n');
+  return { dir, tree, receiptDir, catalogPath };
+}
 
 test('recibo applied não altera o catálogo; verified cadastra só o aplicado e preserva vizinho', async () => {
   const dir = mkdtempSync(`${TEMP_ROOT}/stack-catalog-receipt-`);
@@ -143,6 +181,70 @@ test('recibo applied não altera o catálogo; verified cadastra só o aplicado e
       { code: 'catalog-receipt-stage-invalid' },
     );
     assert.equal(readFileSync(catalogPath, 'utf8'), after);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('composeDir publica o Compose operacional em vez da árvore transitória', async () => {
+  const { dir, tree, receiptDir, catalogPath } = setupFixture();
+  try {
+    const composeDir = join(dir, 'compose');
+    mkdirSync(composeDir, { mode: 0o755 });
+    writeFileSync(join(composeDir, 'alpha.yaml'), 'services: {}\n');
+
+    const result = await catalogReceiptModule.updateCatalogFromVerifiedReceipt({
+      dir: receiptDir,
+      digest: DIGEST,
+      catalogPath,
+      assignedIds: ['alpha'],
+      composeDir,
+    });
+    assert.equal(result.stage, 'cataloged');
+    assert.deepEqual(result.applied, ['alpha']);
+
+    const after = readFileSync(catalogPath, 'utf8');
+    assert.ok(after.includes(`compose: ${join(composeDir, 'alpha.yaml')}`));
+    assert.ok(!after.includes(join(tree, 'stacks/alpha/compose.yaml')));
+    assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'cataloged');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('composeDir sem o Compose do ID falha sem escrever e mantém o recibo em verified', async () => {
+  const { dir, tree, receiptDir, catalogPath } = setupFixture();
+  try {
+    const composeDir = join(dir, 'compose');
+    mkdirSync(composeDir, { mode: 0o755 });
+    const before = readFileSync(catalogPath, 'utf8');
+
+    await assert.rejects(
+      catalogReceiptModule.updateCatalogFromVerifiedReceipt({
+        dir: receiptDir,
+        digest: DIGEST,
+        catalogPath,
+        assignedIds: ['alpha'],
+        composeDir,
+      }),
+      { code: 'catalog-receipt-file-missing' },
+    );
+    assert.equal(readFileSync(catalogPath, 'utf8'), before);
+    assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'verified');
+
+    symlinkSync(join(tree, 'stacks/alpha/compose.yaml'), join(composeDir, 'alpha.yaml'));
+    await assert.rejects(
+      catalogReceiptModule.updateCatalogFromVerifiedReceipt({
+        dir: receiptDir,
+        digest: DIGEST,
+        catalogPath,
+        assignedIds: ['alpha'],
+        composeDir,
+      }),
+      { code: 'catalog-receipt-file-missing' },
+    );
+    assert.equal(readFileSync(catalogPath, 'utf8'), before);
+    assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'verified');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

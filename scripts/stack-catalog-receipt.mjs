@@ -24,6 +24,11 @@
  *   - `compose` vira caminho absoluto canônico dentro da árvore; `env`, quando
  *     declarado, é resolvido no `configRoot` local por
  *     `stack-target-env.mjs`. Conteúdo de `env` não é lido nem devolvido;
+ *   - `composeDir` opcional (absoluto): em vez da árvore transitória, cada
+ *     `compose` da entrada vira `composeDir/<id>.yaml`, exigido como arquivo
+ *     regular, existente e sem symlink. Ausência falha antes de qualquer
+ *     escrita e mantém o recibo em `verified`; sem `composeDir` o
+ *     comportamento anterior (árvore) permanece;
  *   - o merge e a escrita atômica usam `stack-target-catalog.mjs`; a prova de
  *     atribuição é a lista `applied` do recibo. Vizinhança, `enabled` e demais
  *     campos locais são preservados pelo helper de catálogo;
@@ -54,7 +59,14 @@ const PRIVATE_MASK = 0o077;
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001F\u007F]/;
 const DIGEST_PATTERN = /^(?:sha256:)?([0-9a-f]{64})$/;
 
-const ALLOWED_OPTIONS = new Set(['dir', 'digest', 'catalogPath', 'configRoot', 'assignedIds']);
+const ALLOWED_OPTIONS = new Set([
+  'dir',
+  'digest',
+  'catalogPath',
+  'configRoot',
+  'assignedIds',
+  'composeDir',
+]);
 
 const CLI_FLAGS = new Map([
   ['--dir', 'dir'],
@@ -62,6 +74,7 @@ const CLI_FLAGS = new Map([
   ['--catalog', 'catalogPath'],
   ['--assigned-ids', 'assignedIds'],
   ['--config-root', 'configRoot'],
+  ['--compose-dir', 'composeDir'],
 ]);
 
 /**
@@ -315,16 +328,47 @@ function resolveComposePath(treePath, relativePath, id) {
 }
 
 /**
+ * Resolve o `compose` operacional já copiado para `composeDir/<id>.yaml`,
+ * exigindo arquivo regular, existente e sem symlink. Não consulta a árvore.
+ *
+ * @param {string} composeDir
+ * @param {string} id
+ * @returns {string}
+ */
+function resolveOperationalComposePath(composeDir, id) {
+  const target = join(composeDir, `${id}.yaml`);
+  let info;
+  try {
+    info = lstatSync(target);
+  } catch {
+    fail('catalog-receipt-file-missing', `${id}: compose operacional ausente em composeDir`, {
+      id,
+    });
+  }
+  if (!info.isFile() || info.isSymbolicLink()) {
+    fail(
+      'catalog-receipt-file-missing',
+      `${id}: compose operacional precisa ser arquivo regular sem symlink`,
+      { id },
+    );
+  }
+  return target;
+}
+
+/**
  * Monta as entradas de catálogo apenas para os IDs aplicados, na ordem do
- * recibo. `project` só aparece quando declarado no manifesto.
+ * recibo. `project` só aparece quando declarado no manifesto. Com
+ * `composeDir`, o caminho publicado é `composeDir/<id>.yaml`; sem ele, o
+ * `compose` é resolvido dentro da árvore.
  *
  * @param {readonly { id: string, compose: string, env?: string, project?: string }[]} stacks
  * @param {readonly string[]} applied
  * @param {string} treePath
  * @param {string | undefined} configRoot
+ * @param {string | undefined} composeDir
  * @returns {Array<{ id: string, compose: string, env?: string, project?: string }>}
  */
-function buildEntries(stacks, applied, treePath, configRoot) {
+function buildEntries(stacks, applied, treePath, configRoot, composeDir) {
   const byId = new Map(stacks.map((entry) => [entry.id, entry]));
   const entries = [];
   for (const id of applied) {
@@ -334,7 +378,10 @@ function buildEntries(stacks, applied, treePath, configRoot) {
     }
     const catalogEntry = {
       id,
-      compose: resolveComposePath(treePath, entry.compose, id),
+      compose:
+        composeDir === undefined
+          ? resolveComposePath(treePath, entry.compose, id)
+          : resolveOperationalComposePath(composeDir, id),
       ...(entry.env === undefined
         ? {}
         : {
@@ -357,6 +404,7 @@ function buildEntries(stacks, applied, treePath, configRoot) {
  *   catalogPath: string,
  *   assignedIds: string[],
  *   configRoot?: string,
+ *   composeDir?: string,
  * }} options
  * @returns {Promise<Readonly<{
  *   stage: 'cataloged',
@@ -387,6 +435,9 @@ export async function updateCatalogFromVerifiedReceipt(options) {
   const catalogPath = readAbsolutePath(options.catalogPath, 'catálogo');
   if (options.configRoot !== undefined) {
     readAbsolutePath(options.configRoot, 'configRoot');
+  }
+  if (options.composeDir !== undefined) {
+    readAbsolutePath(options.composeDir, 'composeDir');
   }
 
   const receipt = readReceipt({ dir: options.dir });
@@ -422,7 +473,13 @@ export async function updateCatalogFromVerifiedReceipt(options) {
 
   assertStable(tree, manifest);
 
-  const entries = buildEntries(parsed.stacks, receipt.applied, tree.path, options.configRoot);
+  const entries = buildEntries(
+    parsed.stacks,
+    receipt.applied,
+    tree.path,
+    options.configRoot,
+    options.composeDir,
+  );
 
   assertStable(tree, manifest);
 
@@ -449,8 +506,9 @@ function isInside(root, candidate) {
 }
 
 /**
- * CLI fixa: `--dir`, `--digest`, `--catalog`, `--assigned-ids` e opcional `--config-root`.
- * Nenhum comando, script, condição ou argumento posicional é aceito.
+ * CLI fixa: `--dir`, `--digest`, `--catalog`, `--assigned-ids` e opcionais
+ * `--config-root` e `--compose-dir`. Nenhum comando, script, condição ou
+ * argumento posicional é aceito.
  *
  * @param {readonly string[]} argv
  * @returns {Promise<number>}
@@ -480,7 +538,7 @@ async function main(argv) {
 
   if (values.dir === undefined || values.digest === undefined || values.catalogPath === undefined || values.assignedIds === undefined) {
     process.stderr.write(
-      'uso: stack-catalog-receipt --dir <staging> --digest <sha256> --catalog <arquivo> --assigned-ids <JSON> [--config-root <dir>]\n',
+      'uso: stack-catalog-receipt --dir <staging> --digest <sha256> --catalog <arquivo> --assigned-ids <JSON> [--config-root <dir>] [--compose-dir <dir>]\n',
     );
     return 64;
   }
@@ -492,6 +550,7 @@ async function main(argv) {
       catalogPath: values.catalogPath,
       assignedIds: JSON.parse(values.assignedIds),
       ...(values.configRoot === undefined ? {} : { configRoot: values.configRoot }),
+      ...(values.composeDir === undefined ? {} : { composeDir: values.composeDir }),
     });
     process.stdout.write(`stack-catalog-receipt: catálogo catalogado (${result.applied.join(', ')})\n`);
     return 0;

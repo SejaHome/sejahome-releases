@@ -446,8 +446,16 @@ case "$phase" in
   catalog)
     set -- "$stage" "$6" "${10}" "${11}" "${7:-}"
     dir=$1 digest=$2 catalog=$3 assigned=$4 config_root=$5
+    compose_dir=${12:-}
     set -- --dir "$dir" --digest "$digest" --catalog "$catalog" --assigned-ids "$assigned"
     if [ -n "$config_root" ]; then set -- "$@" --config-root "$config_root"; fi
+    if [ -n "$compose_dir" ]; then
+      case "$compose_dir" in
+        /*) ;;
+        *) echo 'stack-remote-phase: compose-dir do catálogo precisa ser absoluto' >&2; exit 65 ;;
+      esac
+      set -- "$@" --compose-dir "$compose_dir"
+    fi
     node "$runtime/scripts/stack-catalog-receipt.mjs" "$@"
     exit
     ;;
