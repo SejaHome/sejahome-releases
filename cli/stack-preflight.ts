@@ -138,9 +138,21 @@ export function preflightStacks(input: StackPreflightInput): StackPreflightResul
   const renderedById = validateCoverage(declaredIds, declaredCounts, input.rendered, blockers);
   const services = mergeServices(renderedById, blockers);
 
+  // Porta já publicada pelo próprio stack em atualização não é conflito; a
+  // ocupação por outro projeto continua bloqueando.
+  const declaredProjects = new Set(
+    input.stacks.stacks.flatMap((entry) => [entry.project ?? entry.id]),
+  );
+  const destination = input.destination.filter((entry) => {
+    const owners = typeof entry.owner === 'string' && entry.owner !== ''
+      ? entry.owner.split(',')
+      : [];
+    return !owners.some((owner) => declaredProjects.has(owner));
+  });
+
   const ports = checkStackPorts({
     compose: { services: services.compose },
-    destination: input.destination,
+    destination,
   });
 
   const publications = ports.publications.map((publication) =>

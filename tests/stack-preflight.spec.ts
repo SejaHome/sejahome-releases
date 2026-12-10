@@ -292,6 +292,22 @@ test('porta já publicada ou ocupada no destino falha independentemente do dono'
   assert.deepEqual(blocker.stacks, ['alpha']);
 });
 
+test('porta do próprio stack em atualização não é conflito', () => {
+  const result = preflightStacks(
+    input({
+      rendered: [
+        rendered('alpha', compose({ web: service([port({ published: '8080' })]) })),
+        rendered('beta'),
+      ],
+      destination: destination([
+        { hostPort: 8080, protocol: 'tcp', owner: 'alpha', state: 'running' },
+      ]),
+    }),
+  );
+
+  assert.equal(result.ok, true);
+});
+
 test('inventário inválido bloqueia em vez de ser ignorado', () => {
   const result = preflightStacks(
     input({ destination: destination([{ hostPort: 0, protocol: 'tcp' }]) }),
