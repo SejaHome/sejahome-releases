@@ -141,7 +141,7 @@ export function preflightStacks(input: StackPreflightInput): StackPreflightResul
   // Porta já publicada pelo próprio stack em atualização não é conflito; a
   // ocupação por outro projeto continua bloqueando.
   const declaredProjects = new Set(
-    input.stacks.stacks.flatMap((entry) => [entry.project ?? entry.id]),
+    input.stacks.stacks.flatMap((entry) => [entry.id, entry.project ?? entry.id]),
   );
   const destination = input.destination.filter((entry) => {
     const owners = typeof entry.owner === 'string' && entry.owner !== ''
