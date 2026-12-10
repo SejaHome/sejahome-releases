@@ -318,6 +318,66 @@ test('promoção com autorização externa injetada conserva os artefatos', asyn
   assert.match(out.text, /promoção registrada: app 2026\.12\.09/);
 });
 
+test('candidate real encadeia promoção sem o bundle local e exige autorização injetada', async (t) => {
+  const repo = makeRepo();
+  const bundle = makeBundle('conteudo-promovido');
+  const out = { text: '' };
+  t.after(() => {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(bundle.dir, { recursive: true, force: true });
+  });
+  const store = new MemoryStore();
+  const candidate = writePlan(repo, 'candidate.json', candidatePlan({
+    artifacts: [{ ...PUBLISHED, file: 'app.tar', digest: bundle.digest }],
+  }));
+  await runFlowCandidate(['--plan', candidate, '--repo', repo, '--bundle', bundle.dir], candidateAdapters(store, out));
+
+  const history = new HistoryStore(store, 'app');
+  const candidateEvent = (await history.verify())[0];
+  assert.ok(candidateEvent);
+  const candidateDigest = (await history.readHead())?.head.record;
+  assert.ok(candidateDigest);
+  assert.equal(candidateEvent.artifacts[0]?.digest, bundle.digest);
+
+  rmSync(bundle.dir, { recursive: true, force: true });
+  const final = writePlan(repo, 'final.json', promotionPlan(candidateDigest, {
+    artifacts: candidateEvent.artifacts,
+  }));
+
+  await assert.rejects(
+    runFlowPromotion(['--plan', final, '--repo', repo], {
+      openStore: () => store,
+      now: () => NOW,
+      write: () => {},
+    }),
+    /fonte externa já verificada/,
+  );
+  assert.equal((await history.readHead())?.head.revision, 1);
+
+  const contextSeen: FlowContext[] = [];
+  await runFlowPromotion(['--plan', final, '--repo', repo], {
+    openStore: (context) => {
+      contextSeen.push(context);
+      return store;
+    },
+    authorization: () => ({
+      ...authorization(candidateDigest),
+      artifacts: candidateEvent.artifacts,
+    }),
+    now: () => NOW,
+    write: (text) => { out.text += text; },
+  });
+
+  const events = await history.verify();
+  assert.equal(events.length, 2);
+  assert.equal(events[0]?.kind, 'candidate-published');
+  assert.equal(events[1]?.kind, 'final-published');
+  assert.deepEqual(events[1]?.artifacts, candidateEvent.artifacts);
+  assert.equal(events[1]?.authorization?.candidateDigest, candidateDigest);
+  assert.equal(contextSeen.every((context) => context.product === 'app'), true);
+  assert.match(out.text, /promoção registrada: app 2026\.12\.09/);
+});
+
 test('modo real sem adaptador falha fechado no candidate e na promoção', async (t) => {
   const repo = makeRepo();
   t.after(() => rmSync(repo, { recursive: true, force: true }));
