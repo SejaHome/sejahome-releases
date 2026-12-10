@@ -1,0 +1,186 @@
+name: Release standard flow (exemplo reutilizável, inativo)
+
+# EXEMPLO INATIVO. Este arquivo permanece em fixtures/ e não é registrado pelo
+# GitHub. Só se torna um workflow reutilizável se for copiado para
+# .github/workflows/ do repositório do motor, com autorização específica.
+#
+# Contrato desta fatia:
+# - gatilho exclusivamente `workflow_call`;
+# - `platform-ref` obrigatório, sem default, aceitando somente SHA completo de
+#   40 hex minúsculos de uma revisão já aprovada do motor; tag, branch, `v1` e
+#   placeholder são recusados;
+# - nenhum secret é declarado;
+# - candidate (QA) e promote (MAIN) continuam bloqueados até existir adaptador
+#   autorizado que injete transporte, verificação de artefato e autorização
+#   independente. Com os adaptadores reais atuais, a CLI falha fechada.
+
+on:
+  workflow_call:
+    inputs:
+      phase:
+        description: 'Fase do fluxo standard: candidate (QA) ou promote (MAIN).'
+        required: true
+        type: string
+      plan:
+        description: Caminho do plano relativo ao checkout do chamador.
+        required: true
+        type: string
+      platform-ref:
+        description: SHA completo de 40 hex da revisão aprovada de SejaHome/sejahome-releases.
+        required: true
+        type: string
+      bundle:
+        description: Diretório do bundle do candidate; proibido na promoção.
+        required: false
+        type: string
+        default: ''
+      environment:
+        description: Ambiente protegido do GitHub (qa para candidate, main para promote).
+        required: true
+        type: string
+      runs-on:
+        description: Runner do job, em JSON.
+        required: false
+        type: string
+        default: '["ubuntu-latest"]'
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Gate do chamador
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 10
+    steps:
+      - name: Validar fase, ambiente, pino e caminhos
+        env:
+          PHASE: ${{ inputs.phase }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          PLATFORM_REF: ${{ inputs.platform-ref }}
+          PLAN_PATH: ${{ inputs.plan }}
+          BUNDLE_PATH: ${{ inputs.bundle }}
+        run: |
+          set -euo pipefail
+          case "$PHASE" in
+            candidate) expected_environment=qa ;;
+            promote) expected_environment=main ;;
+            *)
+              echo "fase inválida: $PHASE (use candidate ou promote)" >&2
+              exit 1
+              ;;
+          esac
+          [[ "$ENVIRONMENT" == "$expected_environment" ]] || {
+            echo "ambiente $ENVIRONMENT incompatível com a fase $PHASE (esperado $expected_environment)" >&2
+            exit 1
+          }
+          [[ "$PLATFORM_REF" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "platform-ref precisa ser SHA completo de 40 hex minúsculos; recebido: $PLATFORM_REF" >&2
+            exit 1
+          }
+          [[ "$PLATFORM_REF" != "0000000000000000000000000000000000000000" ]] || {
+            echo 'platform-ref não pode ser um SHA nulo de placeholder' >&2
+            exit 1
+          }
+          case "$PLATFORM_REF" in
+            dev|main|qa|master|HEAD|v1|v2)
+              echo "platform-ref não pode ser branch ou tag móvel: $PLATFORM_REF" >&2
+              exit 1
+              ;;
+          esac
+          [[ "$PLAN_PATH" == *.yaml || "$PLAN_PATH" == *.yml || "$PLAN_PATH" == *.json ]] || {
+            echo "plano precisa ser .yaml, .yml ou .json: $PLAN_PATH" >&2
+            exit 1
+          }
+          case "$PLAN_PATH" in
+            /*|*..*)
+              echo "plano precisa ser caminho relativo sem '..': $PLAN_PATH" >&2
+              exit 1
+              ;;
+          esac
+          if [[ "$PHASE" == 'promote' && -n "$BUNDLE_PATH" ]]; then
+            echo 'promoção não aceita bundle local; reutilize os mesmos artefatos do candidate' >&2
+            exit 1
+          fi
+          {
+            echo '## Release standard (exemplo inativo)'
+            echo ''
+            echo "- fase: \`$PHASE\`"
+            echo "- ambiente: \`$ENVIRONMENT\`"
+            echo "- motor: \`$PLATFORM_REF\`"
+            echo "- plano: \`$PLAN_PATH\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  contract:
+    name: Contrato do produto e bloqueio operacional
+    needs: gate
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout do chamador
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout do motor no pino imutável
+        uses: actions/checkout@v4
+        with:
+          repository: SejaHome/sejahome-releases
+          ref: ${{ inputs.platform-ref }}
+          path: .release-platform
+          persist-credentials: false
+
+      - name: Conferir que o checkout do motor é o pino informado
+        env:
+          PLATFORM_REF: ${{ inputs.platform-ref }}
+        run: |
+          set -euo pipefail
+          actual=$(git -C .release-platform rev-parse HEAD)
+          [[ "$actual" == "$PLATFORM_REF" ]] || {
+            echo "motor no checkout ($actual) diverge do pino ($PLATFORM_REF)" >&2
+            exit 1
+          }
+
+      - name: Preparar pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Preparar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Instalar o motor
+        working-directory: .release-platform
+        run: pnpm install --frozen-lockfile --ignore-workspace
+
+      - name: Conferir presença do plano
+        env:
+          PLAN_PATH: ${{ inputs.plan }}
+        run: |
+          set -euo pipefail
+          [[ -f "$GITHUB_WORKSPACE/$PLAN_PATH" ]] || {
+            echo "plano não encontrado no checkout: $PLAN_PATH" >&2
+            exit 1
+          }
+
+      - name: Validar a receita do produto
+        run: |
+          set -euo pipefail
+          .release-platform/node_modules/.bin/tsx \
+            .release-platform/cli/release-platform.ts \
+            product validate distribution.yaml --repo "$GITHUB_WORKSPACE"
+
+      - name: Bloquear execução sem adaptador autorizado
+        env:
+          PHASE: ${{ inputs.phase }}
+          PLAN_PATH: ${{ inputs.plan }}
+        run: |
+          set -euo pipefail
+          echo '::error::execução bloqueada: adaptador autorizado ausente'
+          echo "A fase $PHASE exige transporte do histórico e verificação de artefato (QA)"
+          echo 'ou autorização externa independente (MAIN). Nenhum histórico foi gravado.'
+          echo "Plano conferido apenas quanto à presença: $PLAN_PATH"
+          exit 1

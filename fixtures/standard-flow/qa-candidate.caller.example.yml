@@ -1,0 +1,29 @@
+name: Release standard — QA candidate (exemplo inativo)
+
+# EXEMPLO INATIVO. Não está em .github/workflows/ e não dispara nada.
+# Para ativar: copie este arquivo e o reutilizável para o checkout do produto,
+# preencha o pino do motor com um SHA aprovado e obtenha autorização
+# operacional. Não há secret, publicação ou deploy neste chamador.
+#
+# O pino abaixo é deliberadamente um placeholder inválido. Não invente SHA e
+# não presuma que uma tag, um workflow ou uma release já esteja publicada: o
+# gate do reutilizável recusa qualquer valor que não seja SHA completo de 40
+# hex minúsculos de uma revisão aprovada.
+
+on:
+  push:
+    branches: [qa]
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    name: QA — registrar candidate
+    uses: ./.github/workflows/release-standard-flow.yml
+    with:
+      phase: candidate
+      environment: qa
+      plan: release/plans/candidate.yaml
+      bundle: release/bundle
+      platform-ref: "<SHA-40-HEX-DA-REVISAO-APROVADA-DO-MOTOR>"

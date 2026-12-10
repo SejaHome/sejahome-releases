@@ -1,0 +1,33 @@
+name: Release standard — MAIN promote (exemplo inativo)
+
+# EXEMPLO INATIVO. Não está em .github/workflows/ e não dispara nada.
+#
+# A promoção não recebe bundle, não reconstrói e não publica artefato novo:
+# reutiliza os mesmos digests registrados no candidate.
+#
+# A autorização é independente deste chamador, do plano e do checkout. O
+# adaptador autorizado deve obtê-la de fonte externa já verificada (ambiente
+# protegido/revisores ou mecanismo equivalente). Não existe campo
+# `authorization` no plano; a CLI não lê aprovação do checkout. Sem essa fonte,
+# a promoção falha fechada e não avança o histórico.
+#
+# O pino abaixo é deliberadamente um placeholder inválido. Não invente SHA e
+# não presuma publicação: o gate do reutilizável exige SHA completo de 40 hex
+# minúsculos de uma revisão aprovada do motor.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    name: MAIN — promover candidate
+    uses: ./.github/workflows/release-standard-flow.yml
+    with:
+      phase: promote
+      environment: main
+      plan: release/plans/promotion.yaml
+      platform-ref: "<SHA-40-HEX-DA-REVISAO-APROVADA-DO-MOTOR>"
