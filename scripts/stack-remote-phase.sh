@@ -392,12 +392,12 @@ case "${runtime##*/}" in runtime.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-
 phase=${8:-check}
 case "$phase" in
   verify)
+    verify_digest=$6
+    verify_config_root=${7:-}
+    verify_compose_dir=${12:-}
+    verify_environment=${14:-}
     cd -- "$runtime"
     verify_targets() {
-      verify_digest=$6
-      verify_config_root=${7:-}
-      verify_compose_dir=${12:-}
-      verify_environment=${14:-}
       set -- --dir "$stage" --digest "$verify_digest"
       if [ -n "$verify_config_root" ]; then
         set -- "$@" --config-root "$verify_config_root"
