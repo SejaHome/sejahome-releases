@@ -169,14 +169,28 @@ export function validateManifest(
     if (!manifest.basedOn) {
       issues.push(`state=${manifest.state} exige basedOn`);
     }
-    if (
-      manifest.approval.status !== 'approved' ||
-      !manifest.approval.approvedBy.trim()
-    ) {
-      issues.push(`state=${manifest.state} exige aprovação humana registrada`);
-    }
-    if (!isUtcTimestamp(manifest.approval.approvedAt)) {
-      issues.push('approval.approvedAt deve ser timestamp UTC quando aprovado');
+    if (manifest.state === 'rc') {
+      // A publicação QA é uma RC ainda pendente; o registro de aprovação só é
+      // exigido quando a própria RC declara estar aprovada. Uma RC aprovada é
+      // a base aceita por `candidate`, e essa exigência fica em validateCandidate.
+      if (manifest.approval.status === 'approved') {
+        if (!manifest.approval.approvedBy.trim()) {
+          issues.push('state=rc com aprovação exige approvedBy');
+        }
+        if (!isUtcTimestamp(manifest.approval.approvedAt)) {
+          issues.push('approval.approvedAt deve ser timestamp UTC quando aprovado');
+        }
+      }
+    } else {
+      if (
+        manifest.approval.status !== 'approved' ||
+        !manifest.approval.approvedBy.trim()
+      ) {
+        issues.push(`state=${manifest.state} exige aprovação humana registrada`);
+      }
+      if (!isUtcTimestamp(manifest.approval.approvedAt)) {
+        issues.push('approval.approvedAt deve ser timestamp UTC quando aprovado');
+      }
     }
   } else if (manifest.approval.status === 'approved' && !isUtcTimestamp(manifest.approval.approvedAt)) {
     issues.push('approval.approvedAt deve ser timestamp UTC quando aprovado');
@@ -221,6 +235,14 @@ function validateCandidate(
   }
   if (approved.state !== 'rc') {
     issues.push(`candidate exige RC aprovada; basedOn aponta para state=${approved.state}`);
+  }
+  if (
+    approved.approval.status !== 'approved' ||
+    !approved.approval.approvedBy.trim()
+  ) {
+    issues.push('candidate exige RC base com aprovação humana registrada; a RC informada está pendente');
+  } else if (!isUtcTimestamp(approved.approval.approvedAt)) {
+    issues.push('candidate exige RC base aprovada com approval.approvedAt em timestamp UTC');
   }
   if (parsedVersion !== null) {
     let based: ReturnType<typeof parseVersion>;

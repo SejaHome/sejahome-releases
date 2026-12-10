@@ -106,6 +106,60 @@ test('candidate com basedOn de outra linha falha', () => {
   );
 });
 
+function pendingRcManifest(): RawManifest {
+  const manifest = rcManifest();
+  manifest.approval = { status: 'pending', approvedBy: '', approvedAt: '' };
+  return manifest;
+}
+
+test('RC pendente é válida para publicação QA sem aprovação antecipada', () => {
+  const manifest = validateManifest(pendingRcManifest());
+  assert.equal(manifest.state, 'rc');
+  assert.equal(manifest.approval.status, 'pending');
+  assert.equal(manifest.approval.approvedBy, '');
+});
+
+test('RC pendente não serve como base aprovada de candidate', () => {
+  const pending = pendingRcManifest();
+  assert.throws(
+    () => validateManifest(candidateFrom(pending), { approvedRc: pending }),
+    (error: unknown) => error instanceof ManifestValidationError && /pendente/.test(error.message),
+  );
+});
+
+test('approval pending só é aceita em state=rc; candidate e stable continuam exigindo aprovação', () => {
+  const rc = rcManifest();
+  const candidate = candidateFrom(rc);
+  candidate.approval = { status: 'pending', approvedBy: '', approvedAt: '' };
+  assert.throws(
+    () => validateManifest(candidate, { approvedRc: rc }),
+    (error: unknown) => error instanceof ManifestValidationError && /exige aprovação/.test(error.message),
+  );
+
+  const stable = rcManifest();
+  stable.state = 'stable';
+  stable.version = '2026.11.04';
+  stable.basedOn = '2026.11.04~rc1';
+  stable.approval = { status: 'pending', approvedBy: '', approvedAt: '' };
+  assert.throws(
+    () => validateManifest(stable),
+    (error: unknown) => error instanceof ManifestValidationError && /exige aprovação/.test(error.message),
+  );
+});
+
+test('RC aprovada com approvedBy vazio continua inválida', () => {
+  const rc = rcManifest();
+  rc.approval = {
+    status: 'approved',
+    approvedBy: '',
+    approvedAt: '2026-11-25T01:00:00Z',
+  };
+  assert.throws(
+    () => validateManifest(rc),
+    (error: unknown) => error instanceof ManifestValidationError && /approvedBy/.test(error.message),
+  );
+});
+
 test('rc exige sufixo e final não aceita sufixo', () => {
   const rc = rcManifest();
   const rcWithoutSuffix = structuredClone(rc);
