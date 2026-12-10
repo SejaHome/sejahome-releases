@@ -13,6 +13,12 @@ import { parseArgs } from 'node:util';
 import { parse as parseYaml } from 'yaml';
 
 import {
+  createHistoryDevSource,
+  synchronizeDevReferences,
+  type DevSyncReport,
+  type DevSyncWorker,
+} from '../src/dev-reference-sync.js';
+import {
   parseCandidatePlan,
   parsePromotionPlan,
   recordCandidate,
@@ -156,6 +162,10 @@ verificador autorizado é recusado. A CLI não lê ambiente, credenciais, rede,
 workflow nem aprovação do checkout; o transporte precisa ser injetado pelo
 chamador autorizado, caso contrário falha fechada.
 
+Depois do commit, se o chamador injetar os destinos DEV, a referência DEV é
+reconciliada pelo histórico. Falha nessa etapa é reportada como pendência e
+não invalida o candidate já registrado.
+
 Opções:
   --plan <arquivo>   Plano candidate YAML/JSON. Obrigatório.
   --repo <dir>       Checkout do produto. Padrão: diretório atual.
@@ -172,6 +182,10 @@ Lê o plano final e promove o candidate já registrado, conservando os mesmos
 artefatos, sem rebuild. A autorização não pertence ao plano nem ao checkout:
 precisa vir de fonte externa já verificada, injetada pelo chamador autorizado.
 Sem essa fonte, falha fechada.
+
+Depois do commit, se o chamador injetar os destinos DEV, a referência DEV é
+reconciliada pelo histórico. Falha nessa etapa é reportada como pendência e
+não invalida a promoção já registrada.
 
 Opções:
   --plan <arquivo>   Plano de promoção YAML/JSON. Obrigatório.
@@ -424,6 +438,13 @@ export type FlowAdapters = {
   authorization?(context: FlowContext): PromotionAuthorization | null;
   /** Verificador autorizado de artefato já publicado; ausente recusa o candidate. */
   verifyPublished?(context: FlowContext): PublishedArtifactVerifier | undefined;
+  /**
+   * Destinos DEV a reconciliar depois que o candidate/final já foi registrado.
+   * O lock e o metadado são os reais do destino, entregues pelo chamador
+   * autorizado; a CLI não os cria nem lê ambiente. Ausente não reconcilia.
+   * Pendência aqui é reportada e nunca invalida a publicação.
+   */
+  devReference?(context: FlowContext): readonly DevSyncWorker[] | null;
   now?(): Date;
   write?(text: string): void;
 };
@@ -508,6 +529,64 @@ function loadPlanFile<T>(file: string, parsePlan: (raw: unknown, label: string) 
   return parsePlan(parsed, file);
 }
 
+/**
+ * Ponto único de reconciliação pós-publicação, reutilizável pela reentrada de
+ * worker (T07): relê o histórico do mesmo `HistoryStore` e grava apenas a
+ * referência DEV divergente. Não faz rede, polling nem runner; a ligação ao
+ * registro do worker fica fora deste módulo.
+ */
+export function reconcileDevReference(
+  history: HistoryStore,
+  workers: readonly DevSyncWorker[],
+): Promise<DevSyncReport> {
+  return synchronizeDevReferences({
+    product: history.product,
+    history: createHistoryDevSource(history),
+    workers,
+  });
+}
+
+/**
+ * Reconcilia depois do commit já confirmado. Qualquer falha vira pendência
+ * reportada: o registro publicado permanece válido e a próxima chamada
+ * (novo evento ou reentrada de worker) repara pelo histórico.
+ */
+async function reconcileAfterCommit(
+  history: HistoryStore,
+  context: FlowContext,
+  adapters: FlowAdapters,
+  write: (text: string) => void,
+): Promise<void> {
+  const workers = adapters.devReference?.(context);
+  if (workers === null || workers === undefined) return;
+  try {
+    writeDevReferenceReport(await reconcileDevReference(history, workers), write);
+  } catch (error) {
+    write(`referência DEV pendente: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+}
+
+function writeDevReferenceReport(report: DevSyncReport, write: (text: string) => void): void {
+  if (report.target === null) {
+    write('referência DEV: sem publicação oficial\n');
+    return;
+  }
+  const pendingOutcomes = report.outcomes.filter((outcome) => outcome.status === 'pending');
+  if (pendingOutcomes.length > 0) {
+    const detail = pendingOutcomes
+      .map((outcome) => `${outcome.worker}: ${outcome.reason ?? 'pendente'}`
+        + `${outcome.detail === undefined ? '' : ` (${outcome.detail})`}`)
+      .join('; ');
+    write(`referência DEV pendente: ${detail}\n`);
+    return;
+  }
+  const updated = report.outcomes
+    .filter((outcome) => outcome.status === 'updated')
+    .map((outcome) => outcome.worker);
+  const suffix = updated.length === 0 ? 'sem alteração' : `atualizada em ${updated.join(', ')}`;
+  write(`referência DEV: ${report.target.version} ${suffix}\n`);
+}
+
 /** QA: valida produto/artefatos e registra o candidate no transporte injetado. */
 export async function runFlowCandidate(
   args: readonly string[],
@@ -526,10 +605,12 @@ export async function runFlowCandidate(
     ...(values.bundle === undefined ? {} : { bundle: resolve(values.bundle) }),
     ...(verifyPublished === undefined ? {} : { verifyPublished }),
   });
-  (adapters.write ?? process.stdout.write)(
+  const write = adapters.write ?? ((text: string) => { process.stdout.write(text); });
+  write(
     `candidate registrado: ${product} ${plan.version} revisão ${result.head.revision} `
       + `${result.record.digest}\n`,
   );
+  await reconcileAfterCommit(history, context, adapters, write);
 }
 
 /**
@@ -554,10 +635,12 @@ export async function runFlowPromotion(
   const history = new HistoryStore(adapters.openStore(context), product, now);
   const flow = new ReleaseFlow(history, now);
   const result = await recordPromotion(history, flow, plan, authorization, now());
-  (adapters.write ?? process.stdout.write)(
+  const write = adapters.write ?? ((text: string) => { process.stdout.write(text); });
+  write(
     `promoção registrada: ${product} ${plan.version} revisão ${result.head.revision} `
       + `${result.record.digest}\n`,
   );
+  await reconcileAfterCommit(history, context, adapters, write);
 }
 
 function isMainModule(): boolean {

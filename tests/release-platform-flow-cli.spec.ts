@@ -19,6 +19,12 @@ import {
   type HistoryArtifact,
   type StoredObject,
 } from '../src/history.js';
+import {
+  fileDevMetadata,
+  type DestinationLock,
+  type DevSyncWorker,
+} from '../src/dev-reference-sync.js';
+import { readInstalledVersion, writeInstalledVersion } from '../src/installed-version.js';
 import type { PromotionAuthorization } from '../src/promotion.js';
 import { S3ConditionalStore } from '../src/s3-store.js';
 
@@ -116,6 +122,56 @@ function candidateAdapters(store: ConditionalStore, out: { text: string }): Flow
     now: () => NOW,
     write: (text) => { out.text += text; },
   };
+}
+
+const DEV_COMMIT = 'd'.repeat(40);
+const DEV_RUNTIME_DIGEST = `sha256:${'9'.repeat(64)}`;
+
+/** Worker DEV mínimo: metadado real em disco e lock injetado pelo teste. */
+function makeDevWorker(lock: DestinationLock): {
+  readonly dir: string;
+  readonly file: string;
+  readonly worker: DevSyncWorker;
+} {
+  const dir = mkdtempSync(join(tmpdir(), 'flow-cli-dev-'));
+  const file = join(dir, 'version.json');
+  writeInstalledVersion(file, {
+    schema: 1,
+    environment: 'dev',
+    version: null,
+    commit: DEV_COMMIT,
+    artifacts: [{ name: 'runtime', digest: DEV_RUNTIME_DIGEST }],
+    installedAt: '2026-12-10T10:00:00Z',
+  });
+  return { dir, file, worker: { id: 'worker-dev', lock, metadata: fileDevMetadata(file) } };
+}
+
+for (const busy of [false, true]) {
+  test(`candidate reconcilia DEV sem invalidar registro (lock ocupado: ${busy})`, async (t) => {
+    const repo = makeRepo();
+    const store = new MemoryStore();
+    const out = { text: '' };
+    let released = false;
+    const dev = makeDevWorker({
+      acquire: async () => busy ? null : { release: async () => { released = true; } },
+    });
+    t.after(() => {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dev.dir, { recursive: true, force: true });
+    });
+    const plan = writePlan(repo, 'candidate.json', candidatePlan());
+    await runFlowCandidate(['--plan', plan, '--repo', repo], {
+      ...candidateAdapters(store, out),
+      devReference: () => [dev.worker],
+    });
+    const [event] = await new HistoryStore(store, 'app').verify();
+    const installed = readInstalledVersion(dev.file);
+    assert.equal(event?.kind, 'candidate-published');
+    assert.equal(installed?.commit, DEV_COMMIT);
+    assert.equal(installed?.devReference?.version ?? null, busy ? null : event?.version);
+    assert.equal(released, !busy);
+    assert.match(out.text, busy ? /referência DEV pendente: worker-dev: lock-busy/ : /atualizada em worker-dev/);
+  });
 }
 
 test('candidate confere o bundle local e registra pelo transporte injetado', async (t) => {
