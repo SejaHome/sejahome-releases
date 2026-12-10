@@ -20,27 +20,54 @@
  * O render usa `renderStackTargetsWithPlan` e a verificação usa
  * `verifyStackTargets` com exatamente os IDs de `applied`, na ordem do recibo.
  * Nenhuma outra lista de IDs é aceita. O recibo só é avançado por
- * `markReceiptVerified` depois que render e verificação concluem; qualquer
- * erro nesses passos mantém o recibo em `applied`.
+ * `markReceiptVerified` depois que render, verificação e os passos opcionais
+ * abaixo concluem; qualquer erro nesses passos mantém o recibo em `applied`.
+ *
+ * Opções opcionais, retrocompatíveis (string vazia equivale a ausente):
+ *   - `composeDir` absoluto: copia o Compose de cada ID aplicado de
+ *     `tree/<entry.compose>` para `composeDir/<id>.yaml` (mkdir recursivo, sem
+ *     symlink, origem canônica dentro da árvore) e confere cada `files` de
+ *     `release/stacks.yaml` contra `dirname(composeDir)/volumes/<target>` por
+ *     sha256, recusando ausente, symlink ou divergente; extras não são
+ *     enumerados nem apagados;
+ *   - `environment` (`qa`|`prod`): exige `composeDir`, carrega `manifest`
+ *     e grava `version.json` em `configRoot` pelo helper de metadado;
+ *   - `manifest` absoluto, arquivo regular sem symlink: exigido para
+ *     gravar o metadado.
  *
  * Limites:
  *   - `configRoot` é repassado como opção explícita ao render, preservando o
  *     modo local mesmo quando o valor é `undefined`; manifesto com `env`
  *     declarado exige `configRoot` válido;
- *   - plano, ambiente, renders e stdout/stderr do Compose não são devolvidos
- *     nem registrados; o retorno é apenas o recibo já em `verified`;
+ *   - plano, ambiente, renders, conteúdo de arquivos e stdout/stderr do
+ *     Compose não são devolvidos nem registrados; o retorno é apenas o recibo
+ *     já em `verified` e os erros usam códigos `verify-receipt-*` sanitizados;
  *   - a estabilidade cobre a raiz e `release/stacks.yaml`, não o conteúdo de
  *     todos os arquivos Compose referenciados;
  *   - não aplica, não grava catálogo, não adquire lock, não faz SSH/rede e não
  *     é chamado pelo instalador ou workflow neste recorte;
- *   - requer `pnpm build` para o validador em `dist`.
+ *   - requer `pnpm build` para os módulos em `dist`.
  */
 
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  copyFileSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
 import { parse as parseYaml } from 'yaml';
 
+import {
+  buildInstalledMetadata,
+  installedMetadataTarget,
+  writeInstalledMetadata,
+} from './stack-installed-metadata.mjs';
 import {
   markReceiptVerified,
   readReceipt,
@@ -51,6 +78,8 @@ import { verifyStackTargets } from './stack-target-verify.mjs';
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const PRIVATE_MASK = 0o077;
 const DIGEST_PATTERN = /^(?:sha256:)?([0-9a-f]{64})$/;
+const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001F\u007F]/;
+const METADATA_CODE_PATTERN = /^metadata-([a-z0-9-]+)$/;
 
 const ALLOWED_OPTIONS = new Set([
   'dir',
@@ -59,6 +88,9 @@ const ALLOWED_OPTIONS = new Set([
   'compose',
   'timeoutMs',
   'maxOutputBytes',
+  'composeDir',
+  'environment',
+  'manifest',
 ]);
 
 /**
@@ -106,6 +138,55 @@ function loadValidator() {
   return validatorPromise;
 }
 
+/** @type {Promise<{ loadManifestFile: (path: string, options?: { label?: string }) => object }> | undefined} */
+let manifestLoaderPromise;
+
+function loadManifestLoader() {
+  if (manifestLoaderPromise === undefined) {
+    const url = new URL('../dist/src/manifest.js', import.meta.url);
+    manifestLoaderPromise = import(url.href).catch(() => {
+      manifestLoaderPromise = undefined;
+      throw new StackVerifyReceiptError(
+        'verify-receipt-manifest-loader-unavailable',
+        'módulo dist de manifesto indisponível; execute pnpm build antes da verificação',
+      );
+    });
+  }
+  return manifestLoaderPromise;
+}
+
+/** @type {Promise<{
+ *   parseVersion: (text: string) => unknown,
+ *   formatVersion: (version: unknown, format?: string) => string,
+ *   validateInstalledVersion: (raw: unknown, options?: { label?: string }) => unknown,
+ *   readInstalledVersion: (file: string) => { environment?: string },
+ *   writeInstalledVersion: (file: string, value: unknown) => unknown,
+ * }> | undefined} */
+let metadataApiPromise;
+
+function loadMetadataApi() {
+  if (metadataApiPromise === undefined) {
+    const versionUrl = new URL('../dist/src/version.js', import.meta.url);
+    const installedUrl = new URL('../dist/src/installed-version.js', import.meta.url);
+    metadataApiPromise = Promise.all([import(versionUrl.href), import(installedUrl.href)])
+      .then(([version, installed]) => Object.freeze({
+        parseVersion: version.parseVersion,
+        formatVersion: version.formatVersion,
+        validateInstalledVersion: installed.validateInstalledVersion,
+        readInstalledVersion: installed.readInstalledVersion,
+        writeInstalledVersion: installed.writeInstalledVersion,
+      }))
+      .catch(() => {
+        metadataApiPromise = undefined;
+        throw new StackVerifyReceiptError(
+          'verify-receipt-metadata-loader-unavailable',
+          'módulos dist de versão instalada indisponíveis; execute pnpm build antes da verificação',
+        );
+      });
+  }
+  return metadataApiPromise;
+}
+
 /**
  * Verifica somente os alvos aplicados registrados no recibo e avança o recibo
  * de `applied` para `verified` ao final.
@@ -117,6 +198,9 @@ function loadValidator() {
  *   compose?: string,
  *   timeoutMs?: number,
  *   maxOutputBytes?: number,
+ *   composeDir?: string,
+ *   environment?: string,
+ *   manifest?: string,
  * }} options
  * @returns {Promise<Readonly<{
  *   schema: number,
@@ -145,6 +229,7 @@ export async function verifyReceiptTargets(options) {
   }
 
   const expectedDigest = readDigest(options.digest);
+  const optional = readOptionalTargets(options);
   const receipt = readReceipt({ dir: options.dir });
   if (receipt.stage !== 'applied') {
     fail(
@@ -191,7 +276,396 @@ export async function verifyReceiptTargets(options) {
 
   assertStable(tree, manifest);
 
+  try {
+    await publishVerifiedTargets({
+      tree,
+      manifest,
+      applied: receipt.applied,
+      composeDir: optional.composeDir,
+      environment: optional.environment,
+      manifestPath: optional.manifestPath,
+      configRoot: options.configRoot,
+    });
+  } catch (error) {
+    assertStable(tree, manifest);
+    throw error;
+  }
+
+  assertStable(tree, manifest);
+
   return markReceiptVerified({ dir: options.dir, verified: receipt.applied });
+}
+
+/**
+ * Normaliza as opções opcionais da etapa pós-verificação. Recusa antes de
+ * qualquer render para não publicar nada com combinação inválida.
+ *
+ * @param {Record<string, unknown>} options
+ * @returns {Readonly<{
+ *   composeDir: string | undefined,
+ *   environment: 'qa' | 'prod' | undefined,
+ *   manifestPath: string | undefined,
+ * }>}
+ */
+function readOptionalTargets(options) {
+  const composeDir = readOptionalAbsolutePath(
+    options.composeDir,
+    'verify-receipt-compose-dir-invalid',
+    'composeDir precisa ser caminho absoluto',
+  );
+  const manifestPath = readOptionalAbsolutePath(
+    options.manifest,
+    'verify-receipt-manifest-invalid',
+    'manifest precisa ser caminho absoluto',
+  );
+
+  const environment = readEnvironment(options.environment);
+  if (environment !== undefined && composeDir === undefined) {
+    fail(
+      'verify-receipt-compose-dir-required',
+      'environment exige composeDir para publicar o Compose aplicado',
+    );
+  }
+  if (environment !== undefined && manifestPath === undefined) {
+    fail(
+      'verify-receipt-manifest-required',
+      'environment exige manifest para gravar o metadado instalado',
+    );
+  }
+  if (manifestPath !== undefined) assertReleaseManifestPath(manifestPath);
+
+  return Object.freeze({ composeDir, environment, manifestPath });
+}
+
+/** @param {unknown} value @param {string} code @param {string} message @returns {string | undefined} */
+function readOptionalAbsolutePath(value, code, message) {
+  if (value === undefined || value === '') return undefined;
+  if (
+    typeof value !== 'string' ||
+    !isAbsolute(value) ||
+    CONTROL_CHARACTER_PATTERN.test(value)
+  ) {
+    fail(code, message);
+  }
+  return value;
+}
+
+/** @param {unknown} value @returns {'qa' | 'prod' | undefined} */
+function readEnvironment(value) {
+  if (value === undefined || value === '') return undefined;
+  if (value !== 'qa' && value !== 'prod') {
+    fail('verify-receipt-environment-invalid', 'environment aceita apenas qa ou prod');
+  }
+  return value;
+}
+
+/** @param {string} value */
+function assertReleaseManifestPath(value) {
+  let info;
+  try {
+    info = lstatSync(value);
+  } catch {
+    fail('verify-receipt-manifest-invalid', 'manifest não existe ou não foi inspecionado');
+  }
+  if (!info.isFile() || info.isSymbolicLink()) {
+    fail('verify-receipt-manifest-invalid', 'manifest precisa ser arquivo regular sem symlink');
+  }
+  if (info.size > MAX_MANIFEST_BYTES) {
+    fail('verify-receipt-manifest-invalid', 'manifest excede o tamanho permitido');
+  }
+  let canonical;
+  try {
+    canonical = realpathSync(value);
+  } catch {
+    fail('verify-receipt-manifest-invalid', 'manifest não é acessível');
+  }
+  if (canonical !== value) {
+    fail('verify-receipt-manifest-invalid', 'manifest não é caminho canônico');
+  }
+}
+
+/**
+ * Executa, nesta ordem, cópia do Compose aplicado, conferência dos `files`
+ * declarados e gravação do metadado instalado. Cada etapa ausente é ignorada.
+ *
+ * @param {{
+ *   tree: ReturnType<typeof readTrustedTree>,
+ *   manifest: Awaited<ReturnType<typeof readManifest>>,
+ *   applied: readonly string[],
+ *   composeDir: string | undefined,
+ *   environment: 'qa' | 'prod' | undefined,
+ *   manifestPath: string | undefined,
+ *   configRoot: unknown,
+ * }} input
+ */
+async function publishVerifiedTargets(input) {
+  const { tree, manifest, applied, composeDir, environment, manifestPath, configRoot } = input;
+  if (composeDir !== undefined) {
+    copyAppliedCompose(tree, manifest, applied, composeDir);
+    verifyDeclaredFiles(tree, manifest, composeDir);
+  }
+  if (environment !== undefined) {
+    await writeVerifiedMetadata({ environment, manifestPath, configRoot });
+  }
+}
+
+/**
+ * @param {ReturnType<typeof readTrustedTree>} tree
+ * @param {Awaited<ReturnType<typeof readManifest>>} manifest
+ * @param {readonly string[]} applied
+ * @param {string} composeDir
+ */
+function copyAppliedCompose(tree, manifest, applied, composeDir) {
+  const byId = new Map(manifest.value.stacks.map((entry) => [entry.id, entry]));
+  const directory = prepareComposeDir(composeDir);
+  for (const id of applied) {
+    const entry = byId.get(id);
+    if (entry === undefined) {
+      fail('verify-receipt-compose-invalid', 'ID aplicado não existe no manifesto de stacks', { id });
+    }
+    const source = join(tree.path, entry.compose);
+    if (source === tree.path || !isInside(tree.path, source)) {
+      fail('verify-receipt-compose-invalid', 'Compose do manifesto não pertence à árvore do recibo', { id });
+    }
+    let info;
+    try {
+      info = lstatSync(source);
+    } catch {
+      fail('verify-receipt-compose-missing', 'Compose do ID aplicado não existe na árvore', { id });
+    }
+    if (!info.isFile() || info.isSymbolicLink()) {
+      fail('verify-receipt-compose-invalid', 'Compose do ID aplicado precisa ser arquivo regular', { id });
+    }
+    let canonical;
+    try {
+      canonical = realpathSync(source);
+    } catch {
+      fail('verify-receipt-compose-invalid', 'Compose do ID aplicado não é acessível', { id });
+    }
+    if (canonical !== source || !isInside(tree.path, canonical)) {
+      fail('verify-receipt-compose-invalid', 'Compose do ID aplicado não é caminho canônico', { id });
+    }
+
+    const target = join(directory, `${id}.yaml`);
+    try {
+      const existing = lstatSync(target);
+      if (!existing.isFile() || existing.isSymbolicLink()) {
+        fail('verify-receipt-compose-target-invalid', 'destino do Compose não é arquivo regular', { id });
+      }
+    } catch (error) {
+      if (!isEnoent(error)) throw error;
+    }
+    try {
+      copyFileSync(source, target);
+      chmodSync(target, 0o644);
+    } catch {
+      fail('verify-receipt-compose-copy-failed', 'falha ao publicar o Compose verificado', { id });
+    }
+  }
+}
+
+/** @param {string} value @returns {string} */
+function prepareComposeDir(value) {
+  let info;
+  try {
+    info = lstatSync(value);
+  } catch (error) {
+    if (!isEnoent(error)) {
+      fail('verify-receipt-compose-dir-invalid', 'composeDir não pôde ser inspecionado');
+    }
+    try {
+      mkdirSync(value, { recursive: true, mode: 0o755 });
+      info = lstatSync(value);
+    } catch {
+      fail('verify-receipt-compose-dir-invalid', 'composeDir não pôde ser criado');
+    }
+  }
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    fail('verify-receipt-compose-dir-invalid', 'composeDir precisa ser diretório real sem symlink');
+  }
+  return value;
+}
+
+/**
+ * Compara cada arquivo da origem declarada em `files` com o destino publicado
+ * em `volumes/`. Não enumera nem remove conteúdo extra no destino.
+ *
+ * @param {ReturnType<typeof readTrustedTree>} tree
+ * @param {Awaited<ReturnType<typeof readManifest>>} manifest
+ * @param {string} composeDir
+ */
+function verifyDeclaredFiles(tree, manifest, composeDir) {
+  const files = Array.isArray(manifest.value.files) ? manifest.value.files : [];
+  if (files.length === 0) return;
+
+  const volumesRoot = join(dirname(composeDir), 'volumes');
+  for (const file of files) {
+    const source = join(tree.path, file.source);
+    if (source === tree.path || !isInside(tree.path, source)) {
+      fail('verify-receipt-files-invalid', 'origem declarada não pertence à árvore do recibo');
+    }
+    let info;
+    try {
+      info = lstatSync(source);
+    } catch (error) {
+      if (isEnoent(error)) {
+        fail('verify-receipt-files-source-missing', 'origem declarada não existe na árvore');
+      }
+      fail('verify-receipt-files-invalid', 'origem declarada não pôde ser inspecionada');
+    }
+    if (info.isSymbolicLink()) {
+      fail('verify-receipt-files-symlink', 'symlink não é aceito na origem declarada');
+    }
+    let canonical;
+    try {
+      canonical = realpathSync(source);
+    } catch {
+      fail('verify-receipt-files-invalid', 'origem declarada não é acessível');
+    }
+    if (canonical !== source || !isInside(tree.path, canonical)) {
+      fail('verify-receipt-files-invalid', 'origem declarada não é caminho canônico da árvore');
+    }
+
+    const target = resolve(volumesRoot, file.target);
+    if (target === volumesRoot || !isInside(volumesRoot, target)) {
+      fail('verify-receipt-files-invalid', 'destino declarado escapa da raiz de volumes');
+    }
+    compareFileTree(canonical, target);
+  }
+}
+
+/** @param {string} source @param {string} target */
+function compareFileTree(source, target) {
+  let sourceInfo;
+  try {
+    sourceInfo = lstatSync(source);
+  } catch {
+    fail('verify-receipt-files-source-missing', 'origem declarada desapareceu durante a verificação');
+  }
+  if (sourceInfo.isSymbolicLink()) {
+    fail('verify-receipt-files-symlink', 'symlink não é aceito na origem declarada');
+  }
+
+  let targetInfo;
+  try {
+    targetInfo = lstatSync(target);
+  } catch (error) {
+    if (isEnoent(error)) {
+      fail('verify-receipt-files-missing', 'arquivo declarado não foi encontrado no destino');
+    }
+    fail('verify-receipt-files-target-invalid', 'destino declarado não pôde ser inspecionado');
+  }
+  if (targetInfo.isSymbolicLink()) {
+    fail('verify-receipt-files-symlink', 'symlink não é aceito no destino declarado');
+  }
+
+  if (sourceInfo.isDirectory()) {
+    if (!targetInfo.isDirectory()) {
+      fail('verify-receipt-files-type', 'tipo da origem não corresponde ao destino declarado');
+    }
+    let names;
+    try {
+      names = readdirSync(source);
+    } catch {
+      fail('verify-receipt-files-invalid', 'origem declarada não pôde ser enumerada');
+    }
+    for (const name of names) {
+      compareFileTree(join(source, name), join(target, name));
+    }
+    return;
+  }
+
+  if (!sourceInfo.isFile()) {
+    fail('verify-receipt-files-invalid', 'tipo de origem não aceito na conferência');
+  }
+  if (!targetInfo.isFile()) {
+    fail('verify-receipt-files-type', 'tipo da origem não corresponde ao destino declarado');
+  }
+
+  const sourceHash = hashFile(source);
+  const targetHash = hashFile(target);
+  if (sourceHash !== targetHash) {
+    fail('verify-receipt-files-mismatch', 'conteúdo publicado diverge da origem declarada');
+  }
+}
+
+/** @param {string} path @returns {string} */
+function hashFile(path) {
+  let content;
+  try {
+    content = readFileSync(path);
+  } catch {
+    fail('verify-receipt-files-invalid', 'arquivo declarado não pôde ser lido');
+  }
+  return createHash('sha256').update(content).digest('hex');
+}
+
+/**
+ * @param {{
+ *   environment: 'qa' | 'prod',
+ *   manifestPath: string | undefined,
+ *   configRoot: unknown,
+ * }} input
+ */
+async function writeVerifiedMetadata(input) {
+  const { environment, manifestPath, configRoot } = input;
+  const loader = await loadManifestLoader();
+  let release;
+  try {
+    release = loader.loadManifestFile(manifestPath, { label: 'release.yaml' });
+  } catch {
+    fail('verify-receipt-release-manifest-invalid', 'release.yaml não é manifesto de release válido');
+  }
+
+  const api = await loadMetadataApi();
+  let metadata;
+  try {
+    metadata = buildInstalledMetadata(api, {
+      environment,
+      version: release.version,
+      commit: release.commit,
+      artifacts: release.artifacts,
+    });
+  } catch (error) {
+    fail(metadataErrorCode(error), 'metadado de versão instalada recusado');
+  }
+  if (metadata === null) {
+    fail('verify-receipt-metadata-invalid', 'metadado de versão instalada não foi construído');
+  }
+
+  let target;
+  try {
+    target = installedMetadataTarget(api, { configRoot, environment });
+  } catch (error) {
+    fail(metadataErrorCode(error), 'alvo do metadado de versão instalada recusado');
+  }
+
+  try {
+    writeInstalledMetadata(api, target, metadata);
+  } catch {
+    fail('verify-receipt-metadata-write-failed', 'falha ao gravar o metadado de versão instalada');
+  }
+}
+
+/** @param {unknown} error @returns {string} */
+function metadataErrorCode(error) {
+  if (error !== null && typeof error === 'object') {
+    const code = /** @type {{ code?: unknown }} */ (error).code;
+    if (typeof code === 'string') {
+      const match = METADATA_CODE_PATTERN.exec(code);
+      if (match !== null) return `verify-receipt-metadata-${match[1]}`;
+    }
+  }
+  return 'verify-receipt-metadata-invalid';
+}
+
+/** @param {unknown} error @returns {boolean} */
+function isEnoent(error) {
+  return (
+    error !== null &&
+    typeof error === 'object' &&
+    /** @type {{ code?: unknown }} */ (error).code === 'ENOENT'
+  );
 }
 
 /** @param {unknown} value @returns {string} */

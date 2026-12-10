@@ -25,6 +25,10 @@
 #   TARGET_SSH_KNOWN_HOSTS         known_hosts absoluto, regular, não symlink.
 #   TARGET_SSH_IDENTITY            chave privada absoluta, regular, não symlink.
 #   TARGET_SSH_EXPECTED_HOSTNAME   hostname exato conferido no destino.
+#   RELEASE_STACK_ENVIRONMENT      (opcional) vazio ou `qa`/`prod`; quando
+#                                  preenchido, exige RELEASE_STACK_COMPOSE_DIR
+#                                  absoluto. A fase `verify` recebe o valor fixo
+#                                  para conferir o ambiente aplicado.
 #
 # Protocolo:
 #   - o staging é validado no destino antes de qualquer ação: caminho absoluto
@@ -376,6 +380,10 @@ REMOTE
 )
 check_script="$cleanup_script"$'\n'
 check_script+=$(cat <<'REMOTE'
+if [ "$#" -ne 14 ]; then
+  echo 'stack-remote-phase: protocolo remoto incompleto' >&2
+  exit 65
+fi
 runtime=$4
 case "$runtime" in "$stage"/runtime.*) ;; *) exit 65 ;; esac
 [ "${runtime%/*}" = "$stage" ] && [ ! -L "$runtime" ] && [ -d "$runtime" ] || exit 65
@@ -385,33 +393,55 @@ phase=${8:-check}
 case "$phase" in
   verify)
     cd -- "$runtime"
-    node --input-type=module -e '
-      import { verifyReceiptTargets } from "./scripts/stack-verify-receipt.mjs";
-      const [dir, digest, configRoot] = process.argv.slice(1);
-      try { await verifyReceiptTargets({dir, digest, ...(configRoot && {configRoot})}); }
-      catch (error) {
-        const code = error.code ?? "verify-failed";
-        console.error(/^verify-[a-z-]+$/.test(code) ? `${code}: ${error.message}` : code);
-        process.exitCode = 1;
-      }
-    ' -- "$stage" "$6" "${7:-}" || {
-    # Container recém-criado pode ainda estar iniciando: tenta por até ~60 s.
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-      sleep 3
+    verify_targets() {
+      verify_digest=$6
+      verify_config_root=${7:-}
+      verify_compose_dir=${12:-}
+      verify_environment=${14:-}
+      set -- --dir "$stage" --digest "$verify_digest"
+      if [ -n "$verify_config_root" ]; then
+        set -- "$@" --config-root "$verify_config_root"
+      fi
+      if [ -n "$verify_environment" ]; then
+        set -- "$@" --manifest "$stage/release.yaml" \
+          --compose-dir "$verify_compose_dir" --environment "$verify_environment"
+      fi
       node --input-type=module -e '
         import { verifyReceiptTargets } from "./scripts/stack-verify-receipt.mjs";
-        const [dir, digest, configRoot] = process.argv.slice(1);
-        try { await verifyReceiptTargets({dir, digest, ...(configRoot && {configRoot})}); }
-        catch (error) {
+        const args = process.argv.slice(1);
+        const options = {};
+        const assign = (flag, value) => {
+          if (value === "") return;
+          if (flag === "--config-root") options.configRoot = value;
+          else if (flag === "--compose-dir") options.composeDir = value;
+          else if (flag === "--environment") options.environment = value;
+        };
+        try {
+          if (args.length % 2 !== 0) throw new Error("argv");
+          for (let index = 0; index < args.length; index += 2) {
+            const flag = args[index];
+            const value = args[index + 1];
+            if (flag === "--dir") options.dir = value;
+            else if (flag === "--digest") options.digest = value;
+            else if (flag === "--manifest") options.manifest = value;
+            else if (flag === "--config-root" || flag === "--compose-dir" || flag === "--environment") assign(flag, value);
+            else throw new Error("flag");
+          }
+          await verifyReceiptTargets(options);
+        } catch (error) {
           const code = error.code ?? "verify-failed";
           console.error(/^verify-[a-z-]+$/.test(code) ? `${code}: ${error.message}` : code);
           process.exitCode = 1;
         }
-      ' -- "$stage" "$6" "${7:-}" && exit 0
+      ' -- "$@"
+    }
+    verify_targets && exit 0
+    # Container recém-criado pode ainda estar iniciando: tenta por até ~60 s.
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      sleep 3
+      verify_targets && exit 0
     done
     exit 65
-  }
-  exit 0
     ;;
   catalog)
     set -- "$stage" "$6" "${10}" "${11}" "${7:-}"
@@ -481,7 +511,16 @@ elif [[ "$step" =~ ^(check|apply|verify|catalog)$ ]]; then
     [[ ${RELEASE_STACK_PARENT:-} == /* ]] || usage_error 'apply exige pai persistente absoluto'
     [[ ${RELEASE_STACK_COMPOSE_DIR:-} == /* ]] || usage_error 'apply exige compose-dir absoluto'
   fi
-  remote_command="sh -c $(quote_single "$check_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$STAGE_EXEC_TOKEN") $(quote_single "$RELEASE_REMOTE_RUNTIME") $(quote_single "$RELEASE_VERSION") $(quote_single "$RELEASE_DIGEST") $(quote_single "${RELEASE_STACK_CONFIG_ROOT:-}") $(quote_single "$step") $(quote_single "${RELEASE_STACK_PARENT:-}") $(quote_single "${RELEASE_STACK_CATALOG:-}") $(quote_single "${RELEASE_STACK_ASSIGNED_IDS:-}") $(quote_single "${RELEASE_STACK_COMPOSE_DIR:-}") $(quote_single "${RELEASE_STACK_BACKUP_DIR:-}")"
+  environment=${RELEASE_STACK_ENVIRONMENT:-}
+  case "$environment" in
+    ''|qa|prod) ;;
+    *) usage_error 'RELEASE_STACK_ENVIRONMENT inválido: use qa ou prod' ;;
+  esac
+  if [ -n "$environment" ]; then
+    [[ ${RELEASE_STACK_COMPOSE_DIR:-} == /* ]] \
+      || usage_error 'RELEASE_STACK_ENVIRONMENT exige compose-dir absoluto'
+  fi
+  remote_command="sh -c $(quote_single "$check_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$STAGE_EXEC_TOKEN") $(quote_single "$RELEASE_REMOTE_RUNTIME") $(quote_single "$RELEASE_VERSION") $(quote_single "$RELEASE_DIGEST") $(quote_single "${RELEASE_STACK_CONFIG_ROOT:-}") $(quote_single "$step") $(quote_single "${RELEASE_STACK_PARENT:-}") $(quote_single "${RELEASE_STACK_CATALOG:-}") $(quote_single "${RELEASE_STACK_ASSIGNED_IDS:-}") $(quote_single "${RELEASE_STACK_COMPOSE_DIR:-}") $(quote_single "${RELEASE_STACK_BACKUP_DIR:-}") $(quote_single "$environment")"
 else
   remote_command="sh -c $(quote_single "$cleanup_script") stack-remote-phase $(quote_single "$TARGET_SSH_EXPECTED_HOSTNAME") $(quote_single "$STAGE_REMOTE_DIR") $(quote_single "$payload_arg")"
 fi

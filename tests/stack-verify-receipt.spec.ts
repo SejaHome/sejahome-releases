@@ -82,8 +82,12 @@ function writeComposeMock(dir: string, log: string, psFile: string): string {
   return path;
 }
 
-function setup(t: TestContext): {
+function setup(
+  t: TestContext,
+  options: { readonly files?: readonly { source: string; target: string }[] } = {},
+): {
   readonly dir: string;
+  readonly tree: string;
   readonly receiptDir: string;
   readonly receiptFile: string;
   readonly compose: string;
@@ -102,18 +106,22 @@ function setup(t: TestContext): {
   mkdirSync(join(tree, 'stacks/beta'), { recursive: true });
   writeFileSync(join(tree, 'stacks/alpha/compose.yaml'), 'services: {}\n');
   writeFileSync(join(tree, 'stacks/beta/compose.yaml'), 'services: {}\n');
-  writeFileSync(
-    join(tree, 'release/stacks.yaml'),
-    [
-      'schema: 1',
-      'stacks:',
-      '  - id: alpha',
-      '    compose: stacks/alpha/compose.yaml',
-      '  - id: beta',
-      '    compose: stacks/beta/compose.yaml',
-      '',
-    ].join('\n'),
+  const manifestLines = ['schema: 1'];
+  if (options.files !== undefined && options.files.length > 0) {
+    manifestLines.push('files:');
+    for (const file of options.files) {
+      manifestLines.push(`  - source: ${file.source}`, `    target: ${file.target}`);
+    }
+  }
+  manifestLines.push(
+    'stacks:',
+    '  - id: alpha',
+    '    compose: stacks/alpha/compose.yaml',
+    '  - id: beta',
+    '    compose: stacks/beta/compose.yaml',
+    '',
   );
+  writeFileSync(join(tree, 'release/stacks.yaml'), manifestLines.join('\n'));
   chmodSync(tree, 0o700);
 
   const receiptDir = join(dir, 'receipt');
@@ -136,7 +144,24 @@ function setup(t: TestContext): {
   );
   const compose = writeComposeMock(dir, log, psFile);
 
-  return { dir, receiptDir, receiptFile: join(receiptDir, 'receipt.json'), compose, log, psFile };
+  return {
+    dir,
+    tree,
+    receiptDir,
+    receiptFile: join(receiptDir, 'receipt.json'),
+    compose,
+    log,
+    psFile,
+  };
+}
+
+function writeReleaseFixture(dir: string): string {
+  const path = join(dir, 'release.yaml');
+  writeFileSync(
+    path,
+    readFileSync(new URL('../fixtures/release.example.yaml', import.meta.url), 'utf8'),
+  );
+  return path;
 }
 
 function readInvocations(logPath: string): { args: string[]; cwd: string }[] {
@@ -221,6 +246,121 @@ test('erro de verificação não altera o recibo aplicado', async (t) => {
   assert.equal(mismatch.code, 'verify-receipt-digest-mismatch');
   assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'applied');
   assert.equal(readFileSync(receiptFile, 'utf8'), before);
+});
+
+const PRODUCT_CONTENT = 'app:\n  value: 1\n';
+
+function setupProductFiles(
+  t: TestContext,
+  targetContent = PRODUCT_CONTENT,
+): {
+  readonly dir: string;
+  readonly tree: string;
+  readonly receiptDir: string;
+  readonly compose: string;
+  readonly composeDir: string;
+  readonly configRoot: string;
+  readonly manifest: string;
+} {
+  const { dir, tree, receiptDir, compose } = setup(t, {
+    files: [{ source: 'assets/config.yml', target: 'app/config.yml' }],
+  });
+  mkdirSync(join(tree, 'assets'), { recursive: true });
+  writeFileSync(join(tree, 'assets/config.yml'), PRODUCT_CONTENT);
+  mkdirSync(join(dir, 'volumes/app'), { recursive: true });
+  writeFileSync(join(dir, 'volumes/app/config.yml'), targetContent);
+  const composeDir = join(dir, 'compose');
+  const configRoot = join(dir, 'config');
+  mkdirSync(configRoot);
+  return {
+    dir,
+    tree,
+    receiptDir,
+    compose,
+    composeDir,
+    configRoot,
+    manifest: writeReleaseFixture(dir),
+  };
+}
+
+test('caminho completo publica Compose, confere files e grava o metadado', async (t) => {
+  const { tree, receiptDir, compose, composeDir, configRoot, manifest } = setupProductFiles(t);
+
+  const result = await verifyReceiptTargetsForTest({
+    dir: receiptDir,
+    digest: DIGEST,
+    compose,
+    composeDir,
+    environment: 'qa',
+    manifest,
+    configRoot,
+  });
+
+  assert.equal(result.stage, 'verified');
+  assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'verified');
+
+  // Só o ID aplicado foi copiado, com o conteúdo exato da árvore.
+  assert.deepEqual(readdirSync(composeDir).sort(), ['alpha.yaml']);
+  assert.equal(
+    readFileSync(join(composeDir, 'alpha.yaml'), 'utf8'),
+    readFileSync(join(tree, 'stacks/alpha/compose.yaml'), 'utf8'),
+  );
+
+  const installed = JSON.parse(readFileSync(join(configRoot, 'version.json'), 'utf8')) as {
+    environment: string;
+    version: string;
+    commit: string;
+    artifacts: readonly { name: string; digest: string }[];
+  };
+  assert.equal(installed.environment, 'qa');
+  assert.equal(installed.version, '2026.11.04-rc01');
+  assert.equal(installed.commit, '0123456789abcdef0123456789abcdef01234567');
+  assert.deepEqual(installed.artifacts, [
+    {
+      name: 'app',
+      digest: 'sha256:d39fe4fe9135530231f41089b59b2b592a033bbbe89c7bcabde8ecae63af87ec',
+    },
+  ]);
+});
+
+test('arquivo declarado divergente mantém o recibo em applied', async (t) => {
+  const { receiptDir, compose, composeDir, configRoot, manifest } = setupProductFiles(
+    t,
+    'app:\n  value: 2\n',
+  );
+
+  const failure = await rejectionOf(
+    verifyReceiptTargetsForTest({
+      dir: receiptDir,
+      digest: DIGEST,
+      compose,
+      composeDir,
+      environment: 'qa',
+      manifest,
+      configRoot,
+    }),
+  );
+
+  assert.equal(failure.code, 'verify-receipt-files-mismatch');
+  assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'applied');
+  assert.equal(readdirSync(configRoot).includes('version.json'), false);
+});
+
+test('environment sem composeDir é recusado sem avançar o recibo', async (t) => {
+  const { receiptDir, compose } = setup(t);
+
+  const failure = await rejectionOf(
+    verifyReceiptTargetsForTest({
+      dir: receiptDir,
+      digest: DIGEST,
+      compose,
+      environment: 'qa',
+      configRoot: join(receiptDir, 'unused'),
+    }),
+  );
+
+  assert.equal(failure.code, 'verify-receipt-compose-dir-required');
+  assert.equal(receiptModule.readReceipt({ dir: receiptDir }).stage, 'applied');
 });
 
 function verifyReceiptTargetsForTest(options: Record<string, unknown>): Promise<Receipt> {

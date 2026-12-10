@@ -749,6 +749,9 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_DIGEST: ${{ inputs.expected-digest }}
           RELEASE_STACK_CONFIG_ROOT: ${{ inputs.config-root }}
+          RELEASE_STACK_COMPOSE_DIR: ${{ inputs.compose-dir }}
+          # O input usa qa|production|test; o instalador aceita qa|prod|vazio.
+          RELEASE_STACK_ENVIRONMENT: ${{ inputs.environment == 'qa' && 'qa' || inputs.environment == 'production' && 'prod' || '' }}
         run: bash "$GITHUB_WORKSPACE/.release-platform/scripts/stack-remote-phase.sh" verify
 
       - name: Atualizar catálogo no destino
