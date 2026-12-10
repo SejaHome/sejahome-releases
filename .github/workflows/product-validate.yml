@@ -1,0 +1,78 @@
+name: Product validate
+
+on:
+  workflow_call:
+    inputs:
+      platform-ref:
+        description: SHA imutável (40 hexadecimais) de SejaHome/sejahome-releases usado como plataforma.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Contrato do produto
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validar SHA da plataforma
+        env:
+          PLATFORM_REF: ${{ inputs.platform-ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PLATFORM_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo '::error::platform-ref deve ser um SHA imutável de 40 caracteres hexadecimais.'
+            exit 1
+          fi
+
+      - name: Checkout do chamador
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout da plataforma
+        uses: actions/checkout@v4
+        with:
+          repository: SejaHome/sejahome-releases
+          ref: ${{ inputs.platform-ref }}
+          path: .release-platform
+          persist-credentials: false
+
+      - name: Preparar pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - name: Preparar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Instalar plataforma
+        working-directory: .release-platform
+        run: pnpm install --frozen-lockfile --ignore-workspace
+
+      - name: Validar produto
+        env:
+          EVIDENCE_LOG: ${{ runner.temp }}/product-validate/validation.log
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$EVIDENCE_LOG")"
+          args=(product validate distribution.yaml --repo .)
+          {
+            printf '$ release-platform %s\n' "${args[*]}"
+            .release-platform/node_modules/.bin/tsx .release-platform/cli/release-platform.ts "${args[@]}"
+          } 2>&1 | tee -a "$EVIDENCE_LOG"
+
+      - name: Resumo
+        run: |
+          set -euo pipefail
+          {
+            echo ''
+            echo '## Produto validado'
+            echo ''
+            echo "- plataforma: \`${{ inputs.platform-ref }}\`"
+            echo '- manifesto: `distribution.yaml`'
+          } >> "$GITHUB_STEP_SUMMARY"
