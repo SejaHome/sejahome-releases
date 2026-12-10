@@ -368,6 +368,13 @@ jobs:
             fail 'apply exige compose-dir absoluto'
           fi
 
+          # qa/production gravam metadado após a verificação: exigir o destino
+          # antes de qualquer apply para não subir serviço e falhar no verify.
+          if [ "$RELEASE_MODE" = apply ] \
+            && { [ "$RELEASE_ENV" = qa ] || [ "$RELEASE_ENV" = production ]; }; then
+            [ -n "$CONFIG_ROOT" ] || fail 'config-root é obrigatório para qa/production'
+          fi
+
           if [ -n "$CONFIG_ROOT" ]; then
             absolute_path 'config-root' "$CONFIG_ROOT"
             outside_workspace 'config-root' "$CONFIG_ROOT"
