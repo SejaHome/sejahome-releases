@@ -60,6 +60,11 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { parseCatalog } from './stack-target-catalog.mjs';
+import {
+  buildInstalledMetadata,
+  installedMetadataTarget,
+  writeInstalledMetadata,
+} from './stack-installed-metadata.mjs';
 import { join, dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -99,15 +104,6 @@ class DependencyError extends Error {
   }
 }
 
-/** Falha controlada do metadado instalado, com código estável no resultado. */
-class MetadataError extends Error {
-  constructor(code, message) {
-    super(message);
-    this.name = 'MetadataError';
-    this.code = code;
-  }
-}
-
 /**
  * Valida o pai persistente usado pelo `apply`. Precisa ser caminho absoluto
  * real, pertencer ao usuário atual, sem acesso de grupo/outros e gravável.
@@ -135,6 +131,90 @@ function assertPrivateParent(path) {
   } catch {
     throw new UsageError('RELEASE_STACK_PARENT precisa ser gravável');
   }
+}
+
+/**
+ * Inspeciona um caminho absoluto componente a componente. Exige diretório
+ * real (sem symlink) em todo trecho existente, resolve a parte existente com
+ * `realpath` e informa se o caminho final já existe. Nunca cria nada.
+ *
+ * @param {string} absolute
+ * @returns {{ ok: true, complete: boolean } | { ok: false, message: string }}
+ */
+function inspectComposeDirPath(absolute) {
+  const segments = absolute.split('/').filter((segment) => segment !== '');
+  let current = '/';
+  let index = 0;
+  for (; index < segments.length; index += 1) {
+    current = join('/', ...segments.slice(0, index + 1));
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && error.code === 'ENOENT') break;
+      return { ok: false, message: 'RELEASE_STACK_COMPOSE_DIR não pôde ser inspecionado' };
+    }
+    if (info.isSymbolicLink()) {
+      return { ok: false, message: 'RELEASE_STACK_COMPOSE_DIR não pode conter symlink' };
+    }
+    if (!info.isDirectory()) {
+      return { ok: false, message: 'RELEASE_STACK_COMPOSE_DIR precisa ser diretório real' };
+    }
+  }
+
+  const existing = index === 0 ? '/' : join('/', ...segments.slice(0, index));
+  let real;
+  try {
+    real = realpathSync(existing);
+  } catch {
+    return { ok: false, message: 'RELEASE_STACK_COMPOSE_DIR não pôde ser resolvido' };
+  }
+  if (real !== existing) {
+    return { ok: false, message: 'RELEASE_STACK_COMPOSE_DIR não pode conter symlink' };
+  }
+  return { ok: true, complete: index === segments.length };
+}
+
+/**
+ * Valida e prepara o diretório operacional do Compose antes de qualquer
+ * backup ou `up`. Espelha `prepareComposeDir` do verify por recibo: exige
+ * caminho absoluto fora do workspace, e diretório real sem symlink em
+ * qualquer componente (inclusive ancestrais, como o `dirname`). Quando
+ * ausente, cria com `mkdirSync` recursivo 0755 e revalida; quando existe,
+ * exige diretório real.
+ *
+ * @param {string} value
+ * @param {string} workspace
+ * @returns {{ ok: true } | { ok: false, message: string }}
+ */
+function prepareComposeDir(value, workspace) {
+  if (!isAbsolute(value)) {
+    return { ok: false, message: 'RELEASE_STACK_COMPOSE_DIR precisa ser absoluto' };
+  }
+  const absolute = resolve(value);
+  const workspaceRoot = workspace === '' ? '' : resolve(workspace);
+  if (
+    workspaceRoot !== '' &&
+    (absolute === workspaceRoot || absolute.startsWith(`${workspaceRoot}/`))
+  ) {
+    return { ok: false, message: 'RELEASE_STACK_COMPOSE_DIR precisa ficar fora do workspace' };
+  }
+
+  const first = inspectComposeDirPath(absolute);
+  if (!first.ok) return first;
+  if (first.complete) return { ok: true };
+
+  try {
+    mkdirSync(absolute, { recursive: true, mode: 0o755 });
+  } catch {
+    return { ok: false, message: 'RELEASE_STACK_COMPOSE_DIR não pôde ser criado' };
+  }
+  const second = inspectComposeDirPath(absolute);
+  if (!second.ok) return second;
+  if (!second.complete) {
+    return { ok: false, message: 'RELEASE_STACK_COMPOSE_DIR não pôde ser criado' };
+  }
+  return { ok: true };
 }
 
 /**
@@ -853,109 +933,6 @@ function buildCatalogEntries(stacks, tree, ids, plan, composeDir) {
   return entries;
 }
 
-/**
- * Identidade instalada do apply standard QA/PROD. A versão canônica deriva da
- * versão oficial do manifesto e o ambiente declarado só escolhe o formato;
- * nenhum texto de ambiente autentica o alvo — a posse é provada pelo shell sob
- * o lock. Sem ambiente declarado o metadado não existe e o fluxo legado segue
- * intocado.
- *
- * @param {Awaited<ReturnType<typeof loadApis>>} api
- * @param {ReturnType<typeof readConfig>} config
- * @param {{ version: string, commit: string, artifacts: readonly { name: string, digest: string }[] }} release
- */
-function buildInstalledVersion(api, config, release) {
-  const environment = config.metadataEnvironment;
-  if (environment === '') return null;
-
-  let canonical;
-  try {
-    canonical = api.formatVersion(
-      api.parseVersion(release.version),
-      environment === 'qa' ? 'strict' : 'final',
-    );
-  } catch {
-    throw new MetadataError(
-      'metadata-version-invalid',
-      `versão ${release.version} não é ${environment === 'qa' ? 'candidate' : 'final'} publicável`,
-    );
-  }
-
-  let metadata;
-  try {
-    metadata = api.validateInstalledVersion(
-      {
-        schema: 1,
-        environment,
-        version: canonical,
-        commit: release.commit,
-        artifacts: release.artifacts.map(({ name, digest }) => ({ name, digest })),
-      },
-      { label: 'metadado instalado' },
-    );
-  } catch {
-    throw new MetadataError('metadata-invalid', 'metadado de versão instalada inválido no manifesto');
-  }
-  return metadata;
-}
-
-/**
- * Alvo aprovado do metadado: `version.json` diretamente no config-root real.
- * O root precisa existir como diretório; um `version.json` anterior só é
- * aceito se for metadado válido do mesmo ambiente. Symlink de destino é
- * recusado e nada é criado aqui.
- *
- * @param {Awaited<ReturnType<typeof loadApis>>} api
- * @param {ReturnType<typeof readConfig>} config
- */
-function installedVersionTarget(api, config) {
-  const root = config.configRoot;
-  if (typeof root !== 'string' || !isAbsolute(root)) {
-    throw new MetadataError('metadata-root-invalid', 'config-root do metadado precisa ser absoluto');
-  }
-
-  let real;
-  try {
-    real = realpathSync(root);
-  } catch {
-    throw new MetadataError('metadata-root-invalid', 'config-root do metadado não existe');
-  }
-  if (!lstatSync(real).isDirectory()) {
-    throw new MetadataError('metadata-root-invalid', 'config-root do metadado não é diretório');
-  }
-  try {
-    accessSync(real, fsConstants.W_OK);
-  } catch {
-    throw new MetadataError('metadata-root-invalid', 'config-root do metadado não é gravável');
-  }
-
-  const target = join(real, 'version.json');
-  if (!existsSync(target)) return target;
-
-  let info;
-  try {
-    info = lstatSync(target);
-  } catch {
-    throw new MetadataError('metadata-target-invalid', 'version.json existente não pôde ser inspecionado');
-  }
-  if (info.isSymbolicLink() || !info.isFile()) {
-    throw new MetadataError('metadata-target-invalid', 'version.json existente não é arquivo regular');
-  }
-
-  let previous;
-  try {
-    previous = api.readInstalledVersion(target);
-  } catch {
-    throw new MetadataError('metadata-target-invalid', 'version.json existente não é metadado válido');
-  }
-  if (previous.environment !== config.metadataEnvironment) {
-    throw new MetadataError(
-      'metadata-target-mismatch',
-      'version.json existente pertence a outro ambiente',
-    );
-  }
-  return target;
-}
 
 /** Comparação estrutural em memória, sem logar o conteúdo. */
 function stableJson(value) {
@@ -1222,13 +1199,28 @@ async function main(env) {
       let installedMetadata = null;
       let installedVersionPath = '';
       try {
-        installedMetadata = buildInstalledVersion(api, config, release);
+        installedMetadata = buildInstalledMetadata(api, {
+          environment: config.metadataEnvironment,
+          version: release.version,
+          commit: release.commit,
+          artifacts: release.artifacts,
+        });
         if (installedMetadata !== null) {
-          installedVersionPath = installedVersionTarget(api, config);
+          installedVersionPath = installedMetadataTarget(api, {
+            configRoot: config.configRoot,
+            environment: config.metadataEnvironment,
+          });
         }
       } catch (error) {
         const safe = safeError(error, 'metadata-invalid', 'metadado de versão instalada recusado');
         return refusePreUp(safe.code, safe.message);
+      }
+
+      // Diretório operacional do Compose preparado antes de backup/up: cria
+      // se ausente e recusa symlink em qualquer componente.
+      if (config.composeDir !== '') {
+        const prepared = prepareComposeDir(config.composeDir, process.env.GITHUB_WORKSPACE ?? '');
+        if (!prepared.ok) return refusePreUp('compose-dir-invalid', prepared.message);
       }
 
       let backupTaken = false;
@@ -1442,7 +1434,7 @@ async function main(env) {
       //      retorna acima, sem verificação local, e por isso não grava aqui.
       if (installedMetadata !== null) {
         try {
-          api.writeInstalledVersion(installedVersionPath, installedMetadata);
+          writeInstalledMetadata(api, installedVersionPath, installedMetadata);
         } catch (error) {
           return incompleteApply(config, stacks, 'metadata-write-failed', error);
         }
