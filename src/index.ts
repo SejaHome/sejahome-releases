@@ -128,3 +128,14 @@ export {
   type CandidateInput,
   type PromotionInput,
 } from './release-flow.js';
+
+export {
+  OCI_MANIFEST_ACCEPT,
+  RegistryImageError,
+  RegistryImageIntegrityError,
+  parseRegistryImageReference,
+  verifyRegistryImage,
+  type RegistryImageConfig,
+  type RegistryImageReference,
+  type VerifiedRegistryImage,
+} from './registry-image.js';
