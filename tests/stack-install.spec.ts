@@ -10,6 +10,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -939,4 +940,161 @@ test('apply recusa alvo symlink e mantém o diretório externo intocado', (t) =>
   assert.deepEqual(readdirSync(external), [], 'o externo deve permanecer vazio');
   const log = existsSync(fixture.composeLog) ? readFileSync(fixture.composeLog, 'utf8') : '';
   assert.doesNotMatch(log, /(?:^|\n)up(?:-missing)?\n/, 'nada deve subir');
+});
+
+test('apply recusa RELEASE_STACK_COMPOSE_DIR relativo antes do up', (t) => {
+  const fixture = makeFixture(t, {
+    applyState: 'running',
+    compose: { services: { web: {} } },
+    destination: [],
+  });
+  const data = join(fixture.dir, 'data');
+  const configDir = join(data, 'config');
+  const volumes = join(data, 'volumes', 'alpha-dev');
+  const parent = join(fixture.dir, 'installed');
+  const catalog = join(fixture.dir, 'stacks.yaml');
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(volumes, { recursive: true });
+  mkdirSync(parent, { mode: 0o700 });
+  writeFileSync(catalog, 'stacks: []\n', 'utf8');
+
+  const result = runStandard(fixture, makeStandardLock(fixture), {
+    RELEASE_MODE: 'apply',
+    RELEASE_STACK_PARENT: parent,
+    RELEASE_STACK_CATALOG: catalog,
+    RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    RELEASE_STACK_COMPOSE_DIR: 'data/config',
+  });
+
+  assert.equal(result.status, 1, result.stderr);
+  const payload = readResult(fixture.result);
+  assert.equal(payload.reason, 'apply-refused');
+  assert.ok(payload.blockers?.some((item) => item.code === 'compose-dir-invalid'));
+  const log = existsSync(fixture.composeLog) ? readFileSync(fixture.composeLog, 'utf8') : '';
+  assert.doesNotMatch(log, /(?:^|\n)up(?:-missing)?\n/, 'nada deve subir');
+});
+
+test('apply repetido com backup preserva conteúdo local e registra o tar', (t) => {
+  const fixture = makeFixture(t, {
+    applyState: 'running',
+    compose: { services: { web: {} } },
+    destination: [],
+    files: [{ source: 'files/mkdocs.yml', target: 'alpha-dev/mkdocs.yml' }],
+  });
+  const data = join(fixture.dir, 'data');
+  const configDir = join(data, 'config');
+  const volumes = join(data, 'volumes', 'alpha-dev');
+  const parent = join(fixture.dir, 'installed');
+  const catalog = join(fixture.dir, 'stacks.yaml');
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(volumes, { recursive: true });
+  mkdirSync(parent, { mode: 0o700 });
+  writeFileSync(catalog, 'stacks: []\n', 'utf8');
+  const target = join(volumes, 'mkdocs.yml');
+  const lock = makeStandardLock(fixture);
+
+  const first = runStandard(fixture, lock, {
+    RELEASE_MODE: 'apply',
+    RELEASE_STACK_PARENT: parent,
+    RELEASE_STACK_CATALOG: catalog,
+    RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    RELEASE_STACK_COMPOSE_DIR: configDir,
+    MOCK_REQUIRED_FILE: target,
+  });
+  assert.equal(first.status, 0, first.stderr);
+  assert.ok(existsSync(target), 'o alvo deve existir após a primeira aplicação');
+
+  writeFileSync(join(volumes, 'extra.txt'), 'extra\n', 'utf8');
+
+  const today = new Date();
+  const day = [
+    today.getFullYear(),
+    String(today.getMonth() + 1).padStart(2, '0'),
+    String(today.getDate()).padStart(2, '0'),
+  ].join('-');
+  const dayRoot = join('/usr/share/sejahome/tmp/ia', day);
+  mkdirSync(dayRoot, { recursive: true });
+  const backupDir = mkdtempSync(join(dayRoot, 'stack-install-backup-'));
+  chmodSync(backupDir, 0o700);
+  t.after(() => {
+    rmSync(backupDir, { recursive: true, force: true });
+  });
+
+  const second = runStandard(fixture, lock, {
+    RELEASE_MODE: 'apply',
+    RELEASE_STACK_PARENT: parent,
+    RELEASE_STACK_CATALOG: catalog,
+    RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    RELEASE_STACK_COMPOSE_DIR: configDir,
+    RELEASE_STACK_BACKUP_DIR: backupDir,
+    MOCK_REQUIRED_FILE: target,
+  });
+
+  assert.equal(second.status, 0, second.stderr);
+  const archive = join(backupDir, 'alpha-dev.tar');
+  assert.ok(existsSync(archive), 'o tar do backup deve existir');
+  assert.ok(existsSync(`${archive}.sha256`), 'o hash do backup deve existir');
+  assert.ok(existsSync(join(backupDir, 'alpha-dev.backup.json')), 'o metadado do backup deve existir');
+  assert.equal(statSync(backupDir).mode & 0o777, 0o700, 'o backupDir deve permanecer 0700');
+  const listed = spawnSync('tar', ['-tf', archive], { encoding: 'utf8' });
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.match(listed.stdout, /extra\.txt/);
+  assert.equal(readFileSync(join(volumes, 'extra.txt'), 'utf8'), 'extra\n');
+  assert.equal(readResult(fixture.result).ok, true);
+});
+
+test('apply recusa stack disabled com conteúdo existente sem alvo de backup', (t) => {
+  const fixture = makeFixture(t, {
+    disabled: true,
+    applyState: 'running',
+    compose: { services: { web: {} } },
+    destination: [],
+    files: [{ source: 'files/docs', target: 'alpha-dev/docs' }],
+  });
+  const data = join(fixture.dir, 'data');
+  const configDir = join(data, 'config');
+  const volumes = join(data, 'volumes', 'alpha-dev');
+  const parent = join(fixture.dir, 'installed');
+  const catalog = join(fixture.dir, 'stacks.yaml');
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(join(volumes, 'docs'), { recursive: true });
+  mkdirSync(parent, { mode: 0o700 });
+  writeFileSync(join(volumes, 'docs', 'index.md'), '# existente\n', 'utf8');
+  writeFileSync(catalog, 'stacks: []\n', 'utf8');
+
+  const today = new Date();
+  const day = [
+    today.getFullYear(),
+    String(today.getMonth() + 1).padStart(2, '0'),
+    String(today.getDate()).padStart(2, '0'),
+  ].join('-');
+  const dayRoot = join('/usr/share/sejahome/tmp/ia', day);
+  mkdirSync(dayRoot, { recursive: true });
+  const backupDir = mkdtempSync(join(dayRoot, 'stack-install-backup-'));
+  chmodSync(backupDir, 0o700);
+  t.after(() => {
+    rmSync(backupDir, { recursive: true, force: true });
+  });
+
+  const result = runStandard(fixture, makeStandardLock(fixture), {
+    RELEASE_MODE: 'apply',
+    RELEASE_STACK_PARENT: parent,
+    RELEASE_STACK_CATALOG: catalog,
+    RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    RELEASE_STACK_COMPOSE_DIR: configDir,
+    RELEASE_STACK_BACKUP_DIR: backupDir,
+    MOCK_REQUIRED_FILE: join(volumes, 'docs', 'index.md'),
+  });
+
+  assert.equal(result.status, 1, result.stderr);
+  const payload = readResult(fixture.result);
+  assert.equal(payload.reason, 'apply-refused');
+  assert.ok(payload.blockers?.some((item) => item.code === 'backup-target-required'));
+  const log = existsSync(fixture.composeLog) ? readFileSync(fixture.composeLog, 'utf8') : '';
+  assert.doesNotMatch(log, /(?:^|\n)up(?:-missing)?\n/, 'nada deve subir');
+  assert.deepEqual(
+    readdirSync(backupDir).filter((entry) => entry.endsWith('.tar')),
+    [],
+    'nenhum tar deve ser criado',
+  );
 });
