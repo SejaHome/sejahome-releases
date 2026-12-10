@@ -78,6 +78,13 @@ type StandardLock = {
 type FixtureOptions = {
   readonly localEnv?: boolean;
   readonly files?: readonly { readonly source: string; readonly target: string }[];
+  /**
+   * Origens declaradas no manifesto que não são criadas no artefato: provam a
+   * recusa antes do up mesmo com a entrada presente no contrato.
+   */
+  readonly missingSources?: readonly string[];
+  /** Declara o stack como `enabled: false` no manifesto de produto. */
+  readonly disabled?: boolean;
   readonly applyState?: 'running' | 'exited';
   readonly compose: unknown;
   readonly destination: readonly unknown[];
@@ -143,6 +150,7 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
   mkdirSync(bin, { recursive: true });
 
   const fileEntries = options.files ?? [];
+  const missingSources = new Set(options.missingSources ?? []);
   writeFileSync(
     join(bundle, 'release', 'stacks.yaml'),
     [
@@ -158,11 +166,13 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
       '    compose: stacks/alpha/compose.yaml',
       '    project: alpha-dev',
       ...(options.localEnv ? ['    env: app.env'] : []),
+      ...(options.disabled ? ['    enabled: false'] : []),
       '',
     ].join('\n'),
     'utf8',
   );
   for (const file of fileEntries) {
+    if (missingSources.has(file.source)) continue;
     const source = join(bundle, file.source);
     if (basename(file.source).includes('.')) {
       mkdirSync(dirname(source), { recursive: true });
@@ -172,6 +182,8 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
       writeFileSync(join(source, 'index.md'), '# conteúdo\n', 'utf8');
     }
   }
+  // Uma fixture só com origens ausentes ainda precisa empacotar `files/`.
+  if (fileEntries.length > 0) mkdirSync(join(bundle, 'files'), { recursive: true });
   writeFileSync(join(bundle, 'stacks', 'alpha', 'compose.yaml'), 'services:\n  web: {}\n', 'utf8');
   const archive = join(dir, 'bundle.tar');
   const packed = spawnSync(
@@ -201,7 +213,7 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
       ] : []),
       ...(options.applyState ? [
         'case " $* " in',
-        '  *" up -d "*) printf "up\\n" >> "$MOCK_COMPOSE_LOG"; exit 0 ;;',
+        '  *" up -d "*) if [ -n "${MOCK_REQUIRED_FILE:-}" ] && [ ! -f "$MOCK_REQUIRED_FILE" ]; then printf "up-missing\\n" >> "$MOCK_COMPOSE_LOG"; exit 44; fi; printf "up\\n" >> "$MOCK_COMPOSE_LOG"; exit 0 ;;',
         `  *" ps --format json "*) printf "ps\\n" >> "$MOCK_COMPOSE_LOG"; printf '%s\\n' '[{"Service":"web","State":"${options.applyState}"}]'; exit 0 ;;`,
         'esac',
       ] : []),
@@ -817,4 +829,114 @@ test('lock ocupado retorna 75 sem renderizar nem gravar resultado', async (t) =>
   assert.equal(existsSync(fixture.result), false, 'não deve gravar resultado');
   assert.equal(existsSync(fixture.composeLog), false, 'não deve renderizar');
   assert.equal(existsSync(fixture.collectorLog), false, 'não deve coletar portas');
+});
+
+test('apply publica arquivo declarado e sobe após o alvo existir', (t) => {
+  const fixture = makeFixture(t, {
+    applyState: 'running',
+    compose: { services: { web: {} } },
+    destination: [],
+    files: [{ source: 'files/mkdocs.yml', target: 'alpha-dev/mkdocs.yml' }],
+  });
+  const data = join(fixture.dir, 'data');
+  const configDir = join(data, 'config');
+  const volumes = join(data, 'volumes', 'alpha-dev');
+  const parent = join(fixture.dir, 'installed');
+  const catalog = join(fixture.dir, 'stacks.yaml');
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(volumes, { recursive: true });
+  mkdirSync(parent, { mode: 0o700 });
+  writeFileSync(catalog, 'stacks: []\n', 'utf8');
+  const target = join(volumes, 'mkdocs.yml');
+
+  const result = runStandard(fixture, makeStandardLock(fixture), {
+    RELEASE_MODE: 'apply',
+    RELEASE_STACK_PARENT: parent,
+    RELEASE_STACK_CATALOG: catalog,
+    RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    RELEASE_STACK_COMPOSE_DIR: configDir,
+    MOCK_REQUIRED_FILE: target,
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readResult(fixture.result).files, 1);
+  assert.match(readFileSync(fixture.composeLog, 'utf8'), /(?:^|\n)up\n/);
+  assert.ok(existsSync(target), 'o alvo deve ser publicado antes do up');
+  assert.match(readFileSync(target, 'utf8'), /files\/mkdocs\.yml/);
+});
+
+test('apply recusa origem ausente antes do up e não cria o alvo', (t) => {
+  const fixture = makeFixture(t, {
+    applyState: 'running',
+    compose: { services: { web: {} } },
+    destination: [],
+    files: [{ source: 'files/missing.txt', target: 'alpha-dev/missing.txt' }],
+    missingSources: ['files/missing.txt'],
+  });
+  const data = join(fixture.dir, 'data');
+  const configDir = join(data, 'config');
+  const volumes = join(data, 'volumes', 'alpha-dev');
+  const parent = join(fixture.dir, 'installed');
+  const catalog = join(fixture.dir, 'stacks.yaml');
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(volumes, { recursive: true });
+  mkdirSync(parent, { mode: 0o700 });
+  writeFileSync(catalog, 'stacks: []\n', 'utf8');
+  const target = join(volumes, 'missing.txt');
+
+  const result = runStandard(fixture, makeStandardLock(fixture), {
+    RELEASE_MODE: 'apply',
+    RELEASE_STACK_PARENT: parent,
+    RELEASE_STACK_CATALOG: catalog,
+    RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    RELEASE_STACK_COMPOSE_DIR: configDir,
+    MOCK_REQUIRED_FILE: target,
+  });
+
+  assert.equal(result.status, 1, result.stderr);
+  const payload = readResult(fixture.result);
+  assert.equal(payload.reason, 'apply-refused');
+  assert.ok(payload.blockers?.some((item) => item.code === 'files-source-missing'));
+  const log = existsSync(fixture.composeLog) ? readFileSync(fixture.composeLog, 'utf8') : '';
+  assert.doesNotMatch(log, /(?:^|\n)up(?:-missing)?\n/, 'nada deve subir');
+  assert.equal(existsSync(target), false, 'o alvo não deve ser criado');
+});
+
+test('apply recusa alvo symlink e mantém o diretório externo intocado', (t) => {
+  const fixture = makeFixture(t, {
+    applyState: 'running',
+    compose: { services: { web: {} } },
+    destination: [],
+    files: [{ source: 'files/mkdocs.yml', target: 'alpha-dev/mkdocs.yml' }],
+  });
+  const data = join(fixture.dir, 'data');
+  const configDir = join(data, 'config');
+  const volumesRoot = join(data, 'volumes');
+  const external = join(fixture.dir, 'external');
+  const parent = join(fixture.dir, 'installed');
+  const catalog = join(fixture.dir, 'stacks.yaml');
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(volumesRoot, { recursive: true });
+  mkdirSync(external);
+  symlinkSync(external, join(volumesRoot, 'alpha-dev'), 'dir');
+  mkdirSync(parent, { mode: 0o700 });
+  writeFileSync(catalog, 'stacks: []\n', 'utf8');
+  const target = join(volumesRoot, 'alpha-dev', 'mkdocs.yml');
+
+  const result = runStandard(fixture, makeStandardLock(fixture), {
+    RELEASE_MODE: 'apply',
+    RELEASE_STACK_PARENT: parent,
+    RELEASE_STACK_CATALOG: catalog,
+    RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    RELEASE_STACK_COMPOSE_DIR: configDir,
+    MOCK_REQUIRED_FILE: target,
+  });
+
+  assert.equal(result.status, 1, result.stderr);
+  const payload = readResult(fixture.result);
+  assert.equal(payload.reason, 'apply-refused');
+  assert.ok(payload.blockers?.some((item) => item.code === 'files-target-symlink'));
+  assert.deepEqual(readdirSync(external), [], 'o externo deve permanecer vazio');
+  const log = existsSync(fixture.composeLog) ? readFileSync(fixture.composeLog, 'utf8') : '';
+  assert.doesNotMatch(log, /(?:^|\n)up(?:-missing)?\n/, 'nada deve subir');
 });
