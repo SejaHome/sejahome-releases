@@ -67,6 +67,13 @@ type InstallResult = {
   readonly blockers?: readonly InstallBlocker[];
 };
 
+type StandardLock = {
+  readonly root: string;
+  readonly destination: string;
+  readonly owner: string;
+  readonly receipt: string;
+};
+
 type FixtureOptions = {
   readonly localEnv?: boolean;
   readonly applyState?: 'running' | 'exited';
@@ -244,6 +251,60 @@ function runInstaller(fixture: Fixture): SpawnSyncReturns<string> {
     encoding: 'utf8',
     env: installerEnv(fixture),
   });
+}
+
+function makeStandardLock(fixture: Fixture): StandardLock {
+  const root = join(fixture.dir, 'lock-root');
+  const receiptDir = join(fixture.dir, 'receipts');
+  mkdirSync(root);
+  mkdirSync(receiptDir, { mode: 0o700 });
+  return {
+    root,
+    destination: 'alpha-dev',
+    owner: 'SejaHome/sejahome-releases:run-1:1',
+    receipt: join(receiptDir, 'token'),
+  };
+}
+
+function standardEnv(
+  fixture: Fixture,
+  lock: StandardLock,
+  extra: Readonly<Record<string, string>> = {},
+): NodeJS.ProcessEnv {
+  return installerEnv(fixture, {
+    RELEASE_LOCK: '',
+    RELEASE_LOCK_ROOT: lock.root,
+    RELEASE_LOCK_DESTINATION: lock.destination,
+    RELEASE_LOCK_OWNER: lock.owner,
+    RELEASE_LOCK_RECEIPT: lock.receipt,
+    RELEASE_AUTHORIZATION: 'autorizacao-de-teste',
+    RELEASE_ACCESS_EVIDENCE: 'evidencia-de-teste',
+    ...extra,
+  });
+}
+
+function runStandard(
+  fixture: Fixture,
+  lock: StandardLock,
+  extra: Readonly<Record<string, string>> = {},
+): SpawnSyncReturns<string> {
+  return spawnSync(BASH, [fixture.installer], {
+    encoding: 'utf8',
+    env: standardEnv(fixture, lock, extra),
+  });
+}
+
+function runLockAction(
+  action: 'acquire' | 'release',
+  lock: StandardLock,
+  owner = lock.owner,
+  receipt = lock.receipt,
+): SpawnSyncReturns<string> {
+  return spawnSync(
+    join(ISOLATED_ROOT, 'scripts', 'stack-install-lock.sh'),
+    [action, lock.root, lock.destination, owner, receipt],
+    { encoding: 'utf8' },
+  );
 }
 
 function readResult(path: string): InstallResult {
@@ -494,6 +555,100 @@ test('check recusa RELEASE_STACK_RECEIPT_DIR sem renderizar', (t) => {
   assert.equal(result.status, 64, result.stderr);
   assert.equal(existsSync(fixture.composeLog), false);
   assert.equal(existsSync(fixture.result), false);
+});
+
+test('standard recusa concorrência e marcador sem posse antes do preflight', (t) => {
+  const fixture = makeFixture(t, { compose: { services: { web: {} } }, destination: [] });
+  const lock = makeStandardLock(fixture);
+  const otherReceipt = `${lock.receipt}.other`;
+  const otherOwner = `${lock.owner}-other`;
+  const acquired = runLockAction('acquire', lock, otherOwner, otherReceipt);
+  assert.equal(acquired.status, 0, acquired.stderr);
+  try {
+    const occupied = runStandard(fixture, lock);
+    assert.equal(occupied.status, 75, occupied.stderr);
+  } finally {
+    const released = runLockAction('release', lock, otherOwner, otherReceipt);
+    assert.equal(released.status, 0, released.stderr);
+  }
+  const result = runStandard(fixture, lock, { _STACK_INSTALL_STANDARD: '1' });
+  assert.equal(result.status, 75, result.stderr);
+  assert.match(result.stderr, /posse do lock não comprovada/);
+  assert.equal(existsSync(fixture.composeLog), false);
+  assert.equal(existsSync(fixture.collectorLog), false);
+});
+
+test('standard mantém o lock persistente do runner durante o check e libera ao final', (t) => {
+  const fixture = makeFixture(t, {
+    compose: {
+      name: 'alpha',
+      services: {
+        web: { ports: [{ mode: 'ingress', target: 80, published: '8081', protocol: 'tcp' }] },
+      },
+    },
+    destination: [],
+  });
+  const lock = makeStandardLock(fixture);
+  const evidence = join(fixture.dir, 'lock-evidence');
+  writeExecutable(
+    fixture.collectorBin,
+    [
+      'printf "collector\\n" >> "$MOCK_COLLECTOR_LOG"',
+      'lock_dir="$RELEASE_LOCK_ROOT/$RELEASE_LOCK_DESTINATION.lock"',
+      'if [ ! -e "$MOCK_LEGACY_LOCK" ]; then legacy=absent; else legacy=present; fi',
+      'if [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ]; then lockdir=private-dir; else lockdir=invalid; fi',
+      'if [ -f "$lock_dir/ready" ] && [ ! -L "$lock_dir/ready" ]; then ready=present; else ready=absent; fi',
+      'owner=$(cat -- "$lock_dir/owner" 2>/dev/null || true)',
+      'token=$(cat -- "$RELEASE_LOCK_RECEIPT" 2>/dev/null || true)',
+      'digest=$(printf "%s\\n" "$token" | sha256sum | cut -d" " -f1)',
+      'stored=$(cat -- "$lock_dir/receipt.sha256" 2>/dev/null || true)',
+      'if [ -n "$token" ] && [ "$digest" = "$stored" ]; then receipt=match; else receipt=mismatch; fi',
+      'printf "legacy=%s\\nlock-dir=%s\\nready=%s\\nowner=%s\\nreceipt=%s\\nmarker=%s\\n" \\',
+      '  "$legacy" "$lockdir" "$ready" "$owner" "$receipt" "${_STACK_INSTALL_STANDARD:-}" > "$MOCK_LOCK_EVIDENCE"',
+      'cat "$MOCK_COLLECTOR_OUTPUT"',
+    ].join('\n'),
+  );
+
+  assert.equal(existsSync(lock.receipt), false, 'comprovante não pode existir antes da execução');
+  assert.equal(existsSync(fixture.lock), false, 'lock legado não pode existir antes da execução');
+
+  const execution = runStandard(fixture, lock, {
+    MOCK_LOCK_EVIDENCE: evidence,
+    MOCK_LEGACY_LOCK: fixture.lock,
+  });
+
+  assert.equal(execution.status, 0, execution.stderr);
+  assert.match(execution.stdout, /check ok/);
+
+  assert.equal(
+    readFileSync(evidence, 'utf8'),
+    [
+      'legacy=absent',
+      'lock-dir=private-dir',
+      'ready=present',
+      `owner=${lock.owner}`,
+      'receipt=match',
+      'marker=1',
+      '',
+    ].join('\n'),
+    'o check roda sob o lock do runner, sem o flock legado',
+  );
+
+  const payload = readResult(fixture.result);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.status, 'ok');
+  assert.equal(payload.mode, 'check');
+  assert.equal(payload.publications, 1);
+  assert.equal(readFileSync(fixture.composeLog, 'utf8'), 'compose\n');
+  assert.equal(readFileSync(fixture.collectorLog, 'utf8'), 'collector\n');
+
+  assert.equal(
+    existsSync(join(lock.root, `${lock.destination}.lock`)),
+    false,
+    'o lock persistente deve ser liberado ao final',
+  );
+  assert.equal(existsSync(lock.receipt), false, 'o comprovante deve ser removido ao final');
+  assert.equal(existsSync(fixture.lock), false, 'o flock legado nunca deve ser usado');
 });
 
 test('lock ocupado retorna 75 sem renderizar nem gravar resultado', async (t) => {

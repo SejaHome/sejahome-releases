@@ -199,7 +199,7 @@ function readConfig(env) {
   }
 
   const required = [
-    'RELEASE_LOCK',
+    ...(env._STACK_INSTALL_STANDARD === '1' ? [] : ['RELEASE_LOCK']),
     'RELEASE_MANIFEST',
     'RELEASE_WORK_DIR',
     'RELEASE_VERSION',
