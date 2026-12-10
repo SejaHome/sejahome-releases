@@ -655,6 +655,7 @@ function publishProductFiles(plan) {
     if (directory) {
       mkdirSync(target, { recursive: true });
       cpSync(source, target, { recursive: true, force: true, preserveTimestamps: true });
+      normalizePublishedTree(target);
     } else {
       mkdirSync(dirname(target), { recursive: true });
       copyFileSync(source, target);
@@ -663,6 +664,26 @@ function publishProductFiles(plan) {
     published += 1;
   }
   return published;
+}
+
+/**
+ * Normaliza o conteúdo publicado para leitura pelo serviço: o bundle é
+ * extraído sob umask restritivo e a cópia não deve herdar 0600. Diretórios
+ * ficam 0755; arquivos 0644, preservando o bit de execução quando existia.
+ */
+function normalizePublishedTree(root) {
+  const walk = (path) => {
+    const info = lstatSync(path);
+    if (info.isDirectory()) {
+      chmodSync(path, 0o755);
+      for (const entry of readdirSync(path)) walk(join(path, entry));
+      return;
+    }
+    if (info.isFile()) {
+      chmodSync(path, (info.mode & 0o111) === 0 ? 0o644 : 0o755);
+    }
+  };
+  walk(root);
 }
 
 /** Indica se algum destino declarado já existe antes do apply. */
