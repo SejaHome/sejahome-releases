@@ -196,6 +196,59 @@ test('enabled, project e chaves desconhecidas são estritos', () => {
   );
 });
 
+test('publicIdentity opcional exige marcador version.json em árvore declarada', () => {
+  const files: RawObject[] = [
+    { source: 'docs', target: 'data/docs' },
+    { source: 'stacks', target: 'stacks' },
+  ];
+  const base: RawObject = { schema: 1, files, stacks: [stack()] };
+
+  assert.equal(validateStackProduct(base).publicIdentity, undefined);
+  assert.equal(
+    validateStackProduct({ ...base, publicIdentity: 'data/docs/version.json' }).publicIdentity,
+    'data/docs/version.json',
+  );
+
+  for (const publicIdentity of [
+    'version.json',
+    '/data/docs/version.json',
+    'data\\docs\\version.json',
+    'data/docs/../version.json',
+    'data/docs/identity.json',
+    'data/outro/version.json',
+    'volumes/data/docs/version.json',
+  ]) {
+    assert.throws(
+      () => validateStackProduct({ ...base, publicIdentity }),
+      StackProductValidationError,
+      publicIdentity,
+    );
+  }
+
+  for (const target of ['data/docs/version.json', 'data/docs/version.json/assets']) {
+    assert.throws(
+      () =>
+        validateStackProduct({
+          ...base,
+          files: [...files, { source: 'identity', target }],
+          publicIdentity: 'data/docs/version.json',
+        }),
+      StackProductValidationError,
+      target,
+    );
+  }
+
+  assert.throws(
+    () =>
+      validateStackProduct({
+        schema: 1,
+        stacks: [stack()],
+        publicIdentity: 'data/docs/version.json',
+      }),
+    StackProductValidationError,
+  );
+});
+
 test('carrega release/stacks.yaml e usa o caminho como rótulo de erro', () => {
   const directory = mkdtempSync(join(tmpdir(), 'stack-product-'));
   try {

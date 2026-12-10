@@ -326,6 +326,83 @@ test('caminho completo publica Compose, confere files e grava o metadado', async
   ]);
 });
 
+function setupPublicIdentity(
+  t: TestContext,
+): {
+  readonly receiptDir: string;
+  readonly compose: string;
+  readonly composeDir: string;
+  readonly configRoot: string;
+  readonly manifest: string;
+  readonly marker: string;
+} {
+  const { dir, tree, receiptDir, compose } = setup(t);
+  mkdirSync(join(tree, 'assets'), { recursive: true });
+  writeFileSync(join(tree, 'assets/config.yml'), PRODUCT_CONTENT);
+  mkdirSync(join(dir, 'volumes/app'), { recursive: true });
+  writeFileSync(join(dir, 'volumes/app/config.yml'), PRODUCT_CONTENT);
+  writeFileSync(
+    join(tree, 'release/stacks.yaml'),
+    [
+      'schema: 1',
+      'files:',
+      '  - source: assets',
+      '    target: app',
+      'publicIdentity: app/version.json',
+      'stacks:',
+      '  - id: alpha',
+      '    compose: stacks/alpha/compose.yaml',
+      '',
+    ].join('\n'),
+  );
+  const composeDir = join(dir, 'compose');
+  const configRoot = join(dir, 'config');
+  mkdirSync(configRoot);
+  return {
+    receiptDir,
+    compose,
+    composeDir,
+    configRoot,
+    manifest: writeReleaseFixture(dir),
+    marker: join(dir, 'volumes/app/version.json'),
+  };
+}
+
+test('publicIdentity declarado recusa marcador ausente ou divergente antes do metadado', async (t) => {
+  const absent = setupPublicIdentity(t);
+  const missing = await rejectionOf(
+    verifyReceiptTargetsForTest({
+      dir: absent.receiptDir,
+      digest: DIGEST,
+      compose: absent.compose,
+      composeDir: absent.composeDir,
+      environment: 'qa',
+      manifest: absent.manifest,
+      configRoot: absent.configRoot,
+    }),
+  );
+  assert.equal(missing.code, 'verify-receipt-metadata-public-mismatch');
+  assert.equal(receiptModule.readReceipt({ dir: absent.receiptDir }).stage, 'applied');
+  assert.equal(existsSync(join(absent.configRoot, 'version.json')), false);
+
+  const divergent = setupPublicIdentity(t);
+  writeFileSync(divergent.marker, '{"environment":"qa","version":"outra"}\n');
+  const mismatched = await rejectionOf(
+    verifyReceiptTargetsForTest({
+      dir: divergent.receiptDir,
+      digest: DIGEST,
+      compose: divergent.compose,
+      composeDir: divergent.composeDir,
+      environment: 'qa',
+      manifest: divergent.manifest,
+      configRoot: divergent.configRoot,
+    }),
+  );
+  assert.equal(mismatched.code, 'verify-receipt-metadata-public-mismatch');
+  assert.equal(receiptModule.readReceipt({ dir: divergent.receiptDir }).stage, 'applied');
+  assert.equal(existsSync(join(divergent.configRoot, 'version.json')), false);
+});
+
 test('arquivo declarado divergente mantém o recibo em applied', async (t) => {
   const { receiptDir, compose, composeDir, configRoot, manifest } = setupProductFiles(
     t,

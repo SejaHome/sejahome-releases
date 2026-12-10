@@ -63,7 +63,10 @@ import { parseCatalog } from './stack-target-catalog.mjs';
 import {
   buildInstalledMetadata,
   installedMetadataTarget,
+  preparePublicInstalledMetadata,
+  verifyPublicInstalledMetadata,
   writeInstalledMetadata,
+  writePublicInstalledMetadata,
 } from './stack-installed-metadata.mjs';
 import { join, dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -491,6 +494,7 @@ async function loadApis() {
     readInstalledVersion: installedVersion.readInstalledVersion,
     validateInstalledVersion: installedVersion.validateInstalledVersion,
     writeInstalledVersion: installedVersion.writeInstalledVersion,
+    publicInstalledVersion: installedVersion.publicInstalledVersion,
   };
   for (const [name, value] of Object.entries(functions)) {
     if (typeof value !== 'function') {
@@ -694,6 +698,146 @@ function hasExistingProductFiles(stacks, volumesRoot) {
     const target = resolve(root, file.target);
     return target !== root && target.startsWith(`${root}/`) && existsSync(target);
   });
+}
+
+/**
+ * Pré-validação do marcador público imediatamente antes do backup: exige um
+ * `files[].target` ancestral estrito, cuja origem seja diretório real dentro
+ * da árvore extraída; recusa homônimo na fonte privada (inclusive symlink
+ * pendente) e, quando o pai operacional já existe, inspeciona o marcador
+ * existente pela API oficial (`prepare`). Nada é criado nem escrito.
+ *
+ * @param {{ publicInstalledVersion: (value: unknown) => unknown }} api
+ * @param {{ publicIdentity?: string, files?: readonly { source: string, target: string }[] }} stacks
+ * @param {string} tree
+ * @param {string} volumesRoot
+ * @param {unknown} metadata
+ * @returns {{ markerExists: boolean }}
+ */
+function inspectPublicIdentityBeforeBackup(api, stacks, tree, volumesRoot, metadata) {
+  const identity = stacks.publicIdentity;
+  if (identity === undefined) return { markerExists: false };
+  if (typeof identity !== 'string' || identity === '') {
+    throw filesError(
+      'metadata-public-declaration-invalid',
+      'identidade pública precisa ser caminho relativo',
+    );
+  }
+
+  const files = Array.isArray(stacks.files) ? stacks.files : [];
+  const parent = files
+    .filter((file) => typeof file.target === 'string' && identity.startsWith(`${file.target}/`))
+    .sort((left, right) => right.target.length - left.target.length)[0];
+  if (parent === undefined) {
+    throw filesError(
+      'metadata-public-declaration-invalid',
+      'identidade pública precisa ficar dentro de files[].target declarado',
+    );
+  }
+
+  const sourceRoot = resolve(tree);
+  const source = resolve(sourceRoot, parent.source);
+  if (source !== sourceRoot && !source.startsWith(`${sourceRoot}/`)) {
+    throw filesError('metadata-public-target-invalid', 'origem da árvore pública escapa do artefato');
+  }
+  let sourceInfo;
+  try {
+    sourceInfo = lstatSync(source);
+  } catch {
+    throw filesError(
+      'metadata-public-target-invalid',
+      'origem da árvore pública não existe no artefato',
+    );
+  }
+  if (sourceInfo.isSymbolicLink() || !sourceInfo.isDirectory()) {
+    throw filesError(
+      'metadata-public-target-invalid',
+      'origem da identidade pública precisa ser diretório real',
+    );
+  }
+  let realRoot;
+  let realSource;
+  try {
+    realRoot = realpathSync(sourceRoot);
+    realSource = realpathSync(source);
+  } catch {
+    throw filesError(
+      'metadata-public-target-invalid',
+      'origem da árvore pública não pôde ser resolvida',
+    );
+  }
+  const sourceRelative = source === sourceRoot ? '' : source.slice(sourceRoot.length + 1);
+  if (realSource !== join(realRoot, sourceRelative)) {
+    throw filesError(
+      'metadata-public-target-invalid',
+      'origem da identidade pública não pode conter symlink',
+    );
+  }
+
+  const conflict = join(source, identity.slice(parent.target.length + 1));
+  let conflictInfo = null;
+  try {
+    conflictInfo = lstatSync(conflict);
+  } catch (error) {
+    if (!(error !== null && typeof error === 'object' && error.code === 'ENOENT')) {
+      throw filesError(
+        'metadata-public-target-invalid',
+        'fonte privada do marcador não pôde ser inspecionada',
+      );
+    }
+  }
+  if (conflictInfo !== null) {
+    throw filesError(
+      'metadata-public-source-conflict',
+      'fonte privada não pode distribuir o marcador público',
+    );
+  }
+
+  const root = resolve(volumesRoot);
+  const target = resolve(root, identity);
+  if (target !== root && !target.startsWith(`${root}/`)) {
+    throw filesError('metadata-public-target-invalid', 'identidade pública escapa da raiz de volumes');
+  }
+  const publishedTree = resolve(root, parent.target);
+  if (!target.startsWith(`${publishedTree}/`)) {
+    throw filesError(
+      'metadata-public-target-invalid',
+      'marcador público precisa ficar sob a árvore publicada declarada',
+    );
+  }
+  let parentInfo;
+  try {
+    parentInfo = lstatSync(dirname(target));
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && error.code === 'ENOENT') {
+      return { markerExists: false };
+    }
+    throw filesError(
+      'metadata-public-target-invalid',
+      'pai do marcador público não pôde ser inspecionado',
+    );
+  }
+  if (parentInfo.isSymbolicLink() || !parentInfo.isDirectory()) {
+    throw filesError(
+      'metadata-public-target-invalid',
+      'pai do marcador público precisa ser diretório real',
+    );
+  }
+
+  preparePublicInstalledMetadata(api, { volumesRoot: root, publicIdentity: identity, metadata });
+
+  let markerInfo = null;
+  try {
+    markerInfo = lstatSync(target);
+  } catch (error) {
+    if (!(error !== null && typeof error === 'object' && error.code === 'ENOENT')) {
+      throw filesError(
+        'metadata-public-target-invalid',
+        'marcador público existente não pôde ser inspecionado',
+      );
+    }
+  }
+  return { markerExists: markerInfo !== null };
 }
 
 /**
@@ -1219,6 +1363,7 @@ async function main(env) {
       // backup. Nada é gravado aqui.
       let installedMetadata = null;
       let installedVersionPath = '';
+      let publicMetadataPlan = null;
       try {
         installedMetadata = buildInstalledMetadata(api, {
           environment: config.metadataEnvironment,
@@ -1237,6 +1382,49 @@ async function main(env) {
         return refusePreUp(safe.code, safe.message);
       }
 
+      // Marcador público: a identidade declarada em `stacks.publicIdentity` só
+      // pode ser projetada com o mesmo metadado oficial (QA/PROD) validado
+      // acima. Sem ambiente declarado não há metadado e o marcador é recusado
+      // antes de qualquer efeito.
+      if (stacks.publicIdentity !== undefined && installedMetadata === null) {
+        return refusePreUp(
+          'metadata-public-required',
+          'marcador público exige metadado oficial de versão instalada',
+        );
+      }
+
+      // Volume operacional e marcador público derivados antes de qualquer
+      // efeito: `prepareComposeDir` e as duas vias de `runBackup` reutilizam o
+      // mesmo `volumesRoot`, e o marcador é pré-validado antes do backup. A
+      // materialização continua depois da cópia e antes do up.
+      const declaredFiles = Array.isArray(stacks.files) ? stacks.files : [];
+      let volumesRoot = config.composeDir === '' ? '' : join(dirname(config.composeDir), 'volumes');
+      let markerExists = false;
+      if (stacks.publicIdentity !== undefined) {
+        if (volumesRoot === '') {
+          return refusePreUp(
+            'compose-dir-required',
+            'marcador público exige compose-dir operacional',
+          );
+        }
+        try {
+          markerExists = inspectPublicIdentityBeforeBackup(
+            api,
+            stacks,
+            tree,
+            volumesRoot,
+            installedMetadata,
+          ).markerExists;
+        } catch (error) {
+          const safe = safeError(
+            error,
+            'metadata-public-target-invalid',
+            'marcador público recusado antes do backup',
+          );
+          return refusePreUp(safe.code, safe.message);
+        }
+      }
+
       // Diretório operacional do Compose preparado antes de backup/up: cria
       // se ausente e recusa symlink em qualquer componente.
       if (config.composeDir !== '') {
@@ -1252,7 +1440,6 @@ async function main(env) {
         if (config.backupDir === '') {
           return refusePreUp('backup-dir-required', 'atualização exige backup-dir antes de parar serviços');
         }
-        const volumesRoot = join(dirname(config.composeDir), 'volumes');
         const backup = runBackup(
           config,
           tree,
@@ -1263,16 +1450,13 @@ async function main(env) {
       }
 
       // Publicação de conteúdo: exige diretório operacional de volumes e, se
-      // já existe conteúdo no destino, backup antes do apply mesmo na primeira
-      // associação.
-      const declaredFiles = Array.isArray(stacks.files) ? stacks.files : [];
-      let volumesRoot = '';
+      // já existe conteúdo no destino — ou um marcador público legado —,
+      // backup antes do apply mesmo na primeira associação.
       if (declaredFiles.length > 0) {
         if (config.composeDir === '') {
           return refusePreUp('compose-dir-required', 'publicação de conteúdo exige compose-dir');
         }
-        volumesRoot = join(dirname(config.composeDir), 'volumes');
-        if (!backupTaken && hasExistingProductFiles(stacks, volumesRoot)) {
+        if (!backupTaken && (markerExists || hasExistingProductFiles(stacks, volumesRoot))) {
           if (config.backupDir === '') {
             return refusePreUp(
               'backup-dir-required',
@@ -1377,6 +1561,35 @@ async function main(env) {
         }
       }
 
+      // 4.5) Marcador público de identidade: preparado e gravado depois de a
+      //      árvore declarada estar publicada e antes de qualquer up. Usa o
+      //      mesmo metadado oficial validado acima; `prepare` exige o pai já
+      //      existente no layout publicado. No modo recibo a materialização
+      //      também acontece antes do up; a verificação do recibo é externa.
+      if (stacks.publicIdentity !== undefined) {
+        if (volumesRoot === '') {
+          return refusePreUp(
+            'metadata-public-declaration-invalid',
+            'marcador público exige files[] de árvore declarados',
+          );
+        }
+        try {
+          publicMetadataPlan = preparePublicInstalledMetadata(api, {
+            volumesRoot,
+            publicIdentity: stacks.publicIdentity,
+            metadata: installedMetadata,
+          });
+          writePublicInstalledMetadata(publicMetadataPlan);
+        } catch (error) {
+          const safe = safeError(
+            error,
+            'metadata-public-write-failed',
+            'falha ao materializar marcador público de identidade',
+          );
+          return refusePreUp(safe.code, safe.message);
+        }
+      }
+
       // 5) A partir daqui um up é possível: a árvore passa a ser retida.
       staged.applyStarted = true;
       let applied;
@@ -1434,6 +1647,16 @@ async function main(env) {
           });
         } catch (error) {
           return incompleteApply(config, stacks, 'verify-failed', error);
+        }
+      }
+
+      // 7.4) Marcador público: verificado por bytes depois da verificação dos
+      //      alvos e antes de persistir metadado e catálogo.
+      if (publicMetadataPlan !== null) {
+        try {
+          verifyPublicInstalledMetadata(publicMetadataPlan);
+        } catch (error) {
+          return incompleteApply(config, stacks, 'metadata-public-verify-failed', error);
         }
       }
 

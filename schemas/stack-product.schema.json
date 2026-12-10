@@ -27,6 +27,11 @@
         }
       }
     },
+    "publicIdentity": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/version\\.json$",
+      "description": "Caminho relativo à raiz volumes/ do produto, dentro de um files[].target de árvore, onde o instalador projeta o marcador de identidade pública. O conteúdo do marcador não pertence ao bundle."
+    },
     "stacks": {
       "type": "array",
       "items": {

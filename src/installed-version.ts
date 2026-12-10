@@ -187,6 +187,30 @@ export function updateDevReference(
 }
 
 /**
+ * Projeção pública da identidade instalada: somente os campos estáveis entre
+ * publicações idênticas. Sem caminhos, digests, instalação ou timestamps; em
+ * DEV a referência oficial aparece apenas como `devReference` (a versão).
+ */
+export type PublicInstalledVersion = {
+  readonly schema: 1;
+  readonly environment: InstallEnvironment;
+  readonly version: string | null;
+  readonly commit: string;
+  readonly devReference?: string;
+};
+
+export function publicInstalledVersion(value: InstalledVersion): PublicInstalledVersion {
+  const reference = value.devReference?.version;
+  return {
+    schema: value.schema,
+    environment: value.environment,
+    version: value.version,
+    commit: value.commit,
+    ...(reference ? { devReference: reference } : {}),
+  };
+}
+
+/**
  * Rótulo visual. Exemplos:
  * - DEV com oficial: `AYHA-DEV 2026.12.03-rc08+dev`
  * - DEV sem oficial: `AYHA-DEV`

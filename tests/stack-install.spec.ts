@@ -78,6 +78,10 @@ type StandardLock = {
 
 type FixtureOptions = {
   readonly localEnv?: boolean;
+  /** Versão publicada no manifesto simulado; o padrão é a versão do fixture. */
+  readonly releaseVersion?: string;
+  /** Identidade pública declarada no manifesto de produto. */
+  readonly publicIdentity?: string;
   readonly files?: readonly { readonly source: string; readonly target: string }[];
   /**
    * Origens declaradas no manifesto que não são criadas no artefato: provam a
@@ -100,6 +104,7 @@ type Fixture = {
   readonly dir: string;
   readonly bundle: string;
   readonly digest: string;
+  readonly version: string;
   readonly installer: string;
   readonly lock: string;
   readonly result: string;
@@ -149,6 +154,7 @@ function writeExecutable(path: string, body: string): void {
 
 function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
   const dir = mkdtempSync(join(TEMP_ROOT, 'stack-install-'));
+  const version = options.releaseVersion ?? RELEASE_VERSION;
   const bundle = join(dir, 'bundle');
   const bin = join(dir, 'bin');
   mkdirSync(join(bundle, 'release'), { recursive: true });
@@ -168,6 +174,7 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
             `  - source: ${file.source}`,
             `    target: ${file.target}`,
           ])]),
+      ...(options.publicIdentity === undefined ? [] : [`publicIdentity: ${options.publicIdentity}`]),
       'stacks:',
       '  - id: alpha',
       '    compose: stacks/alpha/compose.yaml',
@@ -207,7 +214,13 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
   );
   assert.equal(packed.status, 0, packed.stderr);
   const digest = `sha256:${createHash('sha256').update(readFileSync(archive)).digest('hex')}`;
-  writeFileSync(join(dir, 'release.yaml'), RELEASE_YAML.replaceAll(RELEASE_DIGEST, digest), 'utf8');
+  writeFileSync(
+    join(dir, 'release.yaml'),
+    RELEASE_YAML
+      .replaceAll(RELEASE_DIGEST, digest)
+      .replace(`version: ${RELEASE_VERSION}`, `version: ${version}`),
+    'utf8',
+  );
 
   const composeOutput = join(dir, 'compose.json');
   const destinationOutput = join(dir, 'destination.json');
@@ -227,7 +240,7 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
       ] : []),
       ...(options.applyState ? [
         'case " $* " in',
-        '  *" up -d "*) if [ -n "${MOCK_REQUIRED_FILE:-}" ] && [ ! -f "$MOCK_REQUIRED_FILE" ]; then printf "up-missing\\n" >> "$MOCK_COMPOSE_LOG"; exit 44; fi; printf "up\\n" >> "$MOCK_COMPOSE_LOG"; exit 0 ;;',
+        '  *" up -d "*) if [ -n "${MOCK_REQUIRED_FILE:-}" ] && [ ! -f "$MOCK_REQUIRED_FILE" ]; then printf "up-missing\\n" >> "$MOCK_COMPOSE_LOG"; exit 44; fi; if [ -n "${MOCK_CAPTURE_FILE:-}" ] && [ -n "${MOCK_REQUIRED_FILE:-}" ] && [ -f "$MOCK_REQUIRED_FILE" ]; then cp -- "$MOCK_REQUIRED_FILE" "$MOCK_CAPTURE_FILE"; fi; printf "up\\n" >> "$MOCK_COMPOSE_LOG"; exit 0 ;;',
         `  *" ps --format json "*) printf "ps\\n" >> "$MOCK_COMPOSE_LOG"; printf '%s\\n' '[{"Service":"web","State":"${options.applyState}"}]'; exit 0 ;;`,
         'esac',
       ] : []),
@@ -252,6 +265,7 @@ function makeFixture(t: TestContext, options: FixtureOptions): Fixture {
     dir,
     bundle: archive,
     digest,
+    version,
     installer: join(ISOLATED_ROOT, 'scripts', 'stack-install.sh'),
     lock: join(dir, 'host.lock'),
     result: join(dir, 'result.json'),
@@ -276,7 +290,7 @@ function installerEnv(
     RELEASE_LOCK: fixture.lock,
     RELEASE_MANIFEST: join(fixture.dir, 'release.yaml'),
     RELEASE_STACKS: '',
-    RELEASE_VERSION,
+    RELEASE_VERSION: fixture.version,
     RELEASE_DIGEST: fixture.digest,
     RELEASE_BUNDLE: fixture.bundle,
     RELEASE_RESULT: fixture.result,
@@ -877,6 +891,58 @@ test('apply publica arquivo declarado e sobe após o alvo existir', (t) => {
   assert.match(readFileSync(fixture.composeLog, 'utf8'), /(?:^|\n)up\n/);
   assert.ok(existsSync(target), 'o alvo deve ser publicado antes do up');
   assert.match(readFileSync(target, 'utf8'), /files\/mkdocs\.yml/);
+});
+
+test('apply PROD publica marcador publicIdentity antes do up igual ao version.json', (t) => {
+  const fixture = makeFixture(t, {
+    releaseVersion: '2026.11.04',
+    publicIdentity: 'alpha-dev/docs/version.json',
+    applyState: 'running',
+    compose: { services: { web: {} } },
+    destination: [],
+    files: [{ source: 'files/docs', target: 'alpha-dev/docs' }],
+  });
+  const data = join(fixture.dir, 'data');
+  const configDir = join(data, 'config');
+  const volumes = join(data, 'volumes', 'alpha-dev');
+  const parent = join(fixture.dir, 'installed');
+  const catalog = join(fixture.dir, 'stacks.yaml');
+  const captured = join(fixture.dir, 'marker-at-up.json');
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(volumes, { recursive: true });
+  mkdirSync(parent, { mode: 0o700 });
+  writeFileSync(catalog, 'stacks: []\n', 'utf8');
+  const marker = join(volumes, 'docs', 'version.json');
+
+  const result = runStandard(fixture, makeStandardLock(fixture), {
+    RELEASE_MODE: 'apply',
+    RELEASE_STACK_PARENT: parent,
+    RELEASE_STACK_CATALOG: catalog,
+    RELEASE_STACK_ASSIGNED_IDS: '["alpha"]',
+    RELEASE_STACK_COMPOSE_DIR: configDir,
+    RELEASE_STACK_CONFIG_ROOT: configDir,
+    RELEASE_STACK_ENVIRONMENT: 'prod',
+    MOCK_REQUIRED_FILE: marker,
+    MOCK_CAPTURE_FILE: captured,
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(readFileSync(fixture.composeLog, 'utf8'), /(?:^|\n)up\n/);
+  assert.ok(existsSync(captured), 'o up deve ocorrer depois de o marcador existir');
+
+  const persisted = JSON.parse(readFileSync(join(configDir, 'version.json'), 'utf8'));
+  const atUp = JSON.parse(readFileSync(captured, 'utf8'));
+  assert.equal(persisted.environment, 'prod');
+  assert.equal(persisted.version, '2026.11.04');
+  assert.equal(persisted.commit, '0123456789abcdef0123456789abcdef01234567');
+  assert.deepEqual(atUp, {
+    schema: 1,
+    environment: persisted.environment,
+    version: persisted.version,
+    commit: persisted.commit,
+  });
+  assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), atUp);
+  assert.equal(readResult(fixture.result).ok, true);
 });
 
 test('apply recusa origem ausente antes do up e não cria o alvo', (t) => {

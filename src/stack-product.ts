@@ -50,6 +50,12 @@ export type StackProductManifest = {
    * backup e antes do recibo/verificação.
    */
   readonly files?: readonly StackProductFile[];
+  /**
+   * Caminho relativo à raiz `volumes/` onde o instalador projeta o marcador de
+   * identidade pública (`version.json`) dentro da árvore declarada em
+   * `files[].target`. O conteúdo do marcador não pertence ao bundle.
+   */
+  readonly publicIdentity?: string;
   readonly stacks: readonly StackProductEntry[];
 };
 
@@ -164,6 +170,8 @@ export function validateStackProduct(
     targets.add(file.target);
   }
 
+  validatePublicIdentity(manifest.publicIdentity, targets, issues);
+
   for (const [index, entry] of manifest.stacks.entries()) {
     const context = `stacks[${index}]`;
 
@@ -209,6 +217,60 @@ export function loadStackProductFile(
 ): StackProductManifest {
   const raw: unknown = parseYaml(readFileSync(path, 'utf8'));
   return validateStackProduct(raw, { ...options, label: options.label ?? path });
+}
+
+/**
+ * Marcador de identidade pública: caminho relativo à raiz `volumes/`, dentro de
+ * uma árvore declarada em `files[].target`, sem colisão explícita e terminando
+ * em `/version.json`. A forma da origem (árvore) e a ausência de symlink são
+ * verificadas pelo instalador durante a publicação.
+ */
+function validatePublicIdentity(
+  value: string | undefined,
+  targets: ReadonlySet<string>,
+  issues: string[],
+): void {
+  if (value === undefined) return;
+  const context = 'publicIdentity';
+
+  if (value.startsWith('/') || /^[A-Za-z]:/.test(value)) {
+    issues.push(`${context} deve ser caminho relativo dentro de volumes/`);
+    return;
+  }
+  if (value.includes('\\') || CONTROL_CHARACTER_PATTERN.test(value)) {
+    issues.push(
+      `${context} deve usar apenas barras '/' e não pode conter caractere de controle`,
+    );
+    return;
+  }
+  const segments = value.split('/');
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    issues.push(`${context} não pode ter segmento vazio, '.' ou '..' (travessia)`);
+    return;
+  }
+  if (!ARTIFACT_PATH_PATTERN.test(value)) {
+    issues.push(
+      `${context} deve usar apenas letras, dígitos, '.', '_' e '-', separados por '/'`,
+    );
+    return;
+  }
+  if (segments.includes('volumes')) {
+    issues.push(`${context} é relativo à raiz volumes/ e não declara o segmento volumes`);
+    return;
+  }
+  if (segments.length < 2 || segments[segments.length - 1] !== 'version.json') {
+    issues.push(`${context} deve terminar em /version.json`);
+    return;
+  }
+
+  if (![...targets].some((target) => value.startsWith(`${target}/`))) {
+    issues.push(`${context} deve ficar dentro de um files[].target de árvore declarada`);
+  }
+  for (const target of targets) {
+    if (target === value || target.startsWith(`${value}/`)) {
+      issues.push(`${context} colide com files[].target ${target}`);
+    }
+  }
 }
 
 function validateArtifactPath(value: string, context: string, issues: string[]): void {

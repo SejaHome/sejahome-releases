@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { lstatSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
+  publicInstalledVersion,
   readInstalledVersion,
   validateInstalledVersion,
   writeInstalledVersion,
@@ -40,9 +41,8 @@ try {
       ...(old?.devReference === undefined ? {} : { devReference: old.devReference }),
     }));
   } else if (mode === 'public' && first) {
-    const { schema, environment, version, commit, devReference } = readInstalledVersion(first);
     // Stable between identical publications; no paths, digests, or timestamps.
-    emit({ schema, environment, version, commit, ...(devReference?.version ? { devReference: devReference.version } : {}) });
+    emit(publicInstalledVersion(readInstalledVersion(first)));
   } else if (mode === 'install' && first && second) {
     writeInstalledVersion(second, readInstalledVersion(first));
   } else {

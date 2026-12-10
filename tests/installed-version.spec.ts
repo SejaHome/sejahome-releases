@@ -15,6 +15,7 @@ import { test } from 'node:test';
 import {
   InstalledVersionError,
   formatInstalledLabel,
+  publicInstalledVersion,
   readInstalledVersion,
   updateDevReference,
   validateInstalledVersion,
@@ -97,6 +98,51 @@ test('valida a identidade por ambiente e deriva o rótulo visual sem gravar +dev
     version: '2026.12.03',
   });
   assert.equal(formatInstalledLabel(prodValue, 'AYHA'), 'AYHA 2026.12.03');
+});
+
+test('projeção pública é estável e não expõe digests, caminhos ou instalação', () => {
+  const devValue = validateInstalledVersion(dev());
+  assert.deepEqual(publicInstalledVersion(devValue), {
+    schema: 1,
+    environment: 'dev',
+    version: null,
+    commit: COMMIT,
+    devReference: '2026.12.03-rc08',
+  });
+
+  const withoutOfficial = validateInstalledVersion({ ...dev(), devReference: null });
+  assert.deepEqual(publicInstalledVersion(withoutOfficial), {
+    schema: 1,
+    environment: 'dev',
+    version: null,
+    commit: COMMIT,
+  });
+
+  const prodValue = validateInstalledVersion({
+    ...qa(),
+    environment: 'prod',
+    version: '2026.12.03',
+  });
+  const projectedProd = publicInstalledVersion(prodValue);
+  assert.deepEqual(projectedProd, {
+    schema: 1,
+    environment: 'prod',
+    version: '2026.12.03',
+    commit: COMMIT,
+  });
+  assert.ok(!('devReference' in projectedProd));
+
+  const changedDigests = validateInstalledVersion({
+    ...dev(),
+    artifacts: [{ name: 'bundle', digest: `sha256:${'e'.repeat(64)}` }],
+    installedAt: '2026-12-10T00:00:00Z',
+  });
+  assert.deepEqual(publicInstalledVersion(changedDigests), publicInstalledVersion(devValue));
+
+  const serialized = JSON.stringify(publicInstalledVersion(devValue));
+  assert.ok(!serialized.includes('sha256:'));
+  assert.ok(!serialized.includes('artifacts'));
+  assert.ok(!serialized.includes('installedAt'));
 });
 
 test('recusa sufixo +dev, identidade curta e cruzamento entre versão e ambiente', () => {

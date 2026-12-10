@@ -37,6 +37,20 @@
  *   - `manifest` absoluto, arquivo regular sem symlink: exigido para
  *     gravar o metadado.
  *
+ * Identidade pública (`publicIdentity` de `release/stacks.yaml`):
+ *   - quando declarada, o marcador `volumesRoot + publicIdentity` é preparado
+ *     pela projeção oficial (`api.publicInstalledVersion`) e verificado por
+ *     bytes ANTES de gravar o metadado instalado; ausente, divergente ou
+ *     symlink bloqueiam a escrita e mantêm o recibo em `applied`;
+ *   - `volumesRoot` é `dirname(composeDir)/volumes`, o mesmo layout usado na
+ *     publicação de `files` e no backup; nada é criado por esta etapa;
+ *   - sem `publicIdentity` declarado não há marcador a verificar e o
+ *     comportamento anterior é preservado, sem inventar identidade;
+ *   - o vínculo digest↔árvore é o já existente no fluxo de apply: o bundle é
+ *     extraído conferindo `sha256` contra o digest declarado e o recibo
+ *     registra esse mesmo digest e a árvore extraída, de onde este módulo lê
+ *     `release/stacks.yaml`. Este módulo não recalcula o bundle.
+ *
  * Limites:
  *   - `configRoot` é repassado como opção explícita ao render, preservando o
  *     modo local mesmo quando o valor é `undefined`; manifesto com `env`
@@ -69,6 +83,8 @@ import { parse as parseYaml } from 'yaml';
 import {
   buildInstalledMetadata,
   installedMetadataTarget,
+  preparePublicInstalledMetadata,
+  verifyPublicInstalledMetadata,
   writeInstalledMetadata,
 } from './stack-installed-metadata.mjs';
 import {
@@ -164,6 +180,7 @@ function loadManifestLoader() {
  *   validateInstalledVersion: (raw: unknown, options?: { label?: string }) => unknown,
  *   readInstalledVersion: (file: string) => { environment?: string },
  *   writeInstalledVersion: (file: string, value: unknown) => unknown,
+ *   publicInstalledVersion: (value: unknown) => unknown,
  * }> | undefined} */
 let metadataApiPromise;
 
@@ -178,6 +195,7 @@ function loadMetadataApi() {
         validateInstalledVersion: installed.validateInstalledVersion,
         readInstalledVersion: installed.readInstalledVersion,
         writeInstalledVersion: installed.writeInstalledVersion,
+        publicInstalledVersion: installed.publicInstalledVersion,
       }))
       .catch(() => {
         metadataApiPromise = undefined;
@@ -429,7 +447,19 @@ async function publishVerifiedTargets(input) {
     verifyDeclaredFiles(tree, manifest, composeDir);
   }
   if (environment !== undefined) {
-    await writeVerifiedMetadata({ environment, manifestPath, configRoot });
+    if (composeDir === undefined) {
+      fail(
+        'verify-receipt-compose-dir-required',
+        'environment exige composeDir para verificar a identidade pública',
+      );
+    }
+    await writeVerifiedMetadata({
+      environment,
+      manifestPath,
+      configRoot,
+      publicIdentity: manifest.value.publicIdentity,
+      volumesRoot: join(dirname(composeDir), 'volumes'),
+    });
   }
 }
 
@@ -629,10 +659,12 @@ function hashFile(path) {
  *   environment: 'qa' | 'prod',
  *   manifestPath: string | undefined,
  *   configRoot: unknown,
+ *   publicIdentity: string | undefined,
+ *   volumesRoot: string,
  * }} input
  */
 async function writeVerifiedMetadata(input) {
-  const { environment, manifestPath, configRoot } = input;
+  const { environment, manifestPath, configRoot, publicIdentity, volumesRoot } = input;
   const loader = await loadManifestLoader();
   let release;
   try {
@@ -662,6 +694,29 @@ async function writeVerifiedMetadata(input) {
     target = installedMetadataTarget(api, { configRoot, environment });
   } catch (error) {
     fail(metadataErrorCode(error), 'alvo do metadado de versão instalada recusado');
+  }
+
+  // Identidade pública declarada no MESMO `release/stacks.yaml` lido da
+  // árvore do recibo (extraída sob o digest pelo fluxo de apply). Prepara a
+  // projeção oficial e confere o marcador publicado antes de gravar o
+  // metadado. Sem declaração, não há marcador a conferir nem identidade a
+  // inventar.
+  if (publicIdentity !== undefined) {
+    let plan;
+    try {
+      plan = preparePublicInstalledMetadata(api, {
+        volumesRoot,
+        publicIdentity,
+        metadata,
+      });
+    } catch (error) {
+      fail(metadataErrorCode(error), 'marcador público de versão instalada recusado');
+    }
+    try {
+      verifyPublicInstalledMetadata(plan);
+    } catch (error) {
+      fail(metadataErrorCode(error), 'marcador público diverge da versão instalada');
+    }
   }
 
   try {
