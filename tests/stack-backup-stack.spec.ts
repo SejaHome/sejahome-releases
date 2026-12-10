@@ -47,6 +47,17 @@ test('para o projeto e gera tar verificável antes da atualização', (t) => {
   assert.equal(check.status, 0, check.stderr);
 });
 
+test('executável docker recebe o subcomando compose na parada', (t) => {
+  const fx = fixture();
+  t.after(() => rmSync(fx.dir, { recursive: true, force: true }));
+  const log = join(fx.dir, 'calls');
+  const docker = join(fx.dir, 'docker');
+  writeCompose(docker, `printf '%s\\n' "$*" >> '${log}'`);
+  const result = run(fx.dir, fx.stage, fx.backup, fx.volumes, docker);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(log, 'utf8'), 'compose -p alpha stop\n');
+});
+
 test('falha ao parar não deixa backup do alvo', (t) => {
   const fx = fixture();
   t.after(() => rmSync(fx.dir, { recursive: true, force: true }));

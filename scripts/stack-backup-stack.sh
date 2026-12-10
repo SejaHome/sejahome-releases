@@ -312,6 +312,13 @@ case "$compose_abs" in
     ;;
 esac
 
+# `docker` é o binário do Docker com o subcomando Compose; os demais
+# executáveis (docker-compose ou wrapper) recebem as opções diretamente.
+compose_argv=("$compose_abs")
+case "${compose_abs##*/}" in
+  docker) compose_argv+=(compose) ;;
+esac
+
 [ -d "$BACKUP_BASE" ] \
   || dependency_error "base de backup ausente: $BACKUP_BASE"
 base_real=$(realpath -e -- "$BACKUP_BASE" 2>/dev/null) \
@@ -443,7 +450,7 @@ for index in "${!projects[@]}"; do
   manifest_path="$backup_real/$project.backup.json"
   published=0
 
-  if ( cd -- "$staging_real" && exec "$compose_abs" -p "$project" stop ) \
+  if ( cd -- "$staging_real" && exec "${compose_argv[@]}" -p "$project" stop ) \
       >/dev/null 2>&1; then
     :
   else
