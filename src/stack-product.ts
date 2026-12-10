@@ -45,7 +45,10 @@ export type StackProductFile = {
 
 export type StackProductManifest = {
   readonly schema: typeof STACK_PRODUCT_SCHEMA_VERSION;
-  /** Conteúdo publicado em `volumes/` depois do apply e antes do recibo. */
+  /**
+   * Conteúdo validado e publicado em `volumes/` antes do `up`, depois do
+   * backup e antes do recibo/verificação.
+   */
   readonly files?: readonly StackProductFile[];
   readonly stacks: readonly StackProductEntry[];
 };

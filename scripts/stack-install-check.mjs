@@ -22,11 +22,13 @@
  *      (`RELEASE_STACK_ASSIGNED_IDS`) — a prova nunca é inferida do manifesto;
  *   8. renderiza de novo com o mesmo contexto e compara plano e renders; se
  *      divergir, encerra sem aplicar;
- *   9. aplica somente os IDs habilitados com `applyStackTargets`, publica os
- *      arquivos declarados em `files` dentro de `volumes/<target>` (preserva o
- *      que não é gerenciado e exige backup quando o destino já existe),
- *      verifica o estado final com `verifyStackTargets` e só então grava o
- *      catálogo com o plano calculado, de forma atômica.
+ *   9. valida todas as origens e destinos de `files`, publica os arquivos
+ *      declarados em `volumes/<target>` ainda antes do `up` (preserva o que não
+ *      é gerenciado, recusa symlink na origem ou em qualquer componente do
+ *      destino e exige backup quando o destino já existe), aplica somente os
+ *      IDs habilitados com `applyStackTargets`, verifica o estado final com
+ *      `verifyStackTargets`, copia o Compose verificado e só então grava o
+ *      metadado e o catálogo com o plano calculado, de forma atômica.
  *
  * Em `apply` standard com `RELEASE_STACK_ENVIRONMENT=qa|prod`, a identidade
  * instalada (versão canônica, commit e digests do manifesto) e o alvo
@@ -444,58 +446,133 @@ function validatedAssociations(stacks, catalogText, assignedIds) {
   });
 }
 
+/** Erro da publicação de conteúdo, com código estável no resultado. */
+function filesError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
 /**
- * Publica os arquivos declarados pelo produto em `volumes/<target>`. Só copia
- * o que foi declarado: arquivos locais não gerenciados e vizinhos são
- * preservados. Recusa symlink na origem ou no destino para não sair da árvore.
+ * Confere uma origem declarada sem copiar nada: precisa existir como arquivo
+ * ou diretório e não pode conter symlink em nenhum nível. Devolve `true` para
+ * diretório, que é o tipo usado na compatibilidade com o destino.
+ *
+ * @param {string} path
+ * @returns {boolean}
+ */
+function inspectProductSource(path) {
+  let info;
+  try {
+    info = lstatSync(path);
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && error.code === 'ENOENT') {
+      throw filesError('files-source-missing', 'origem declarada não existe no artefato');
+    }
+    throw filesError('files-source-invalid', 'origem declarada não pôde ser inspecionada');
+  }
+  if (info.isSymbolicLink()) {
+    throw filesError('files-symlink-refused', 'symlink não é aceito na publicação');
+  }
+  if (info.isDirectory()) {
+    for (const entry of readdirSync(path)) inspectProductSource(join(path, entry));
+    return true;
+  }
+  if (!info.isFile()) {
+    throw filesError('files-type-refused', 'tipo de arquivo não aceito na publicação');
+  }
+  return false;
+}
+
+/**
+ * Confere o destino sem escrever. Todo componente existente abaixo de
+ * `volumesRoot` precisa ser diretório real (nunca symlink, inclusive
+ * intermediários) e o destino final, quando já existe, precisa ter o mesmo
+ * tipo da origem: diretório com diretório, arquivo com arquivo.
+ *
+ * @param {string} volumesRoot
+ * @param {string} target
+ * @param {boolean} sourceIsDirectory
+ */
+function inspectProductTarget(volumesRoot, target, sourceIsDirectory) {
+  let rootInfo = null;
+  try {
+    rootInfo = lstatSync(volumesRoot);
+  } catch (error) {
+    if (!(error !== null && typeof error === 'object' && error.code === 'ENOENT')) {
+      throw filesError('files-target-invalid', 'raiz de volumes não pôde ser inspecionada');
+    }
+  }
+  if (rootInfo !== null && (rootInfo.isSymbolicLink() || !rootInfo.isDirectory())) {
+    throw filesError('files-target-symlink', 'raiz de volumes não pode ser symlink');
+  }
+
+  let current = volumesRoot;
+  for (const segment of target.slice(volumesRoot.length + 1).split('/')) {
+    current = join(current, segment);
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && error.code === 'ENOENT') return;
+      throw filesError('files-target-invalid', 'destino declarado não pôde ser inspecionado');
+    }
+    if (info.isSymbolicLink()) {
+      throw filesError('files-target-symlink', 'destino não pode conter symlink');
+    }
+    if (current === target) {
+      if (sourceIsDirectory ? !info.isDirectory() : !info.isFile()) {
+        throw filesError('files-type-mismatch', 'tipo da origem não corresponde ao destino existente');
+      }
+      return;
+    }
+    if (!info.isDirectory()) {
+      throw filesError('files-type-mismatch', 'componente do destino não é diretório');
+    }
+  }
+}
+
+/**
+ * Valida todas as origens e destinos declarados antes de qualquer escrita.
+ * O destino é conferido lexicalmente dentro de `volumesRoot`, sem resolver
+ * symlink pelo caminho.
  *
  * @param {{ files?: readonly {source: string, target: string}[] }} stacks
  * @param {string} tree
  * @param {string} volumesRoot
+ * @returns {readonly { source: string, target: string, directory: boolean }[]}
+ */
+function validateProductFiles(stacks, tree, volumesRoot) {
+  const files = Array.isArray(stacks.files) ? stacks.files : [];
+  const sourceRoot = resolve(tree);
+  const targetRoot = resolve(volumesRoot);
+  const plan = [];
+  for (const file of files) {
+    const source = resolve(sourceRoot, file.source);
+    if (source !== sourceRoot && !source.startsWith(`${sourceRoot}/`)) {
+      throw filesError('files-path-escape', 'origem declarada escapa da árvore');
+    }
+    const target = resolve(targetRoot, file.target);
+    if (target !== targetRoot && !target.startsWith(`${targetRoot}/`)) {
+      throw filesError('files-path-escape', 'destino declarado escapa da raiz de volumes');
+    }
+    const directory = inspectProductSource(source);
+    inspectProductTarget(targetRoot, target, directory);
+    plan.push({ source, target, directory });
+  }
+  return plan;
+}
+
+/**
+ * Publica o plano já validado. Só copia o que foi declarado: arquivos locais
+ * não gerenciados e vizinhos são preservados; árvore de origem é mesclada no
+ * destino existente, sem remover conteúdo ausente do produto.
+ *
+ * @param {readonly { source: string, target: string, directory: boolean }[]} plan
  * @returns {number} quantidade de entradas publicadas
  */
-function publishProductFiles(stacks, tree, volumesRoot) {
-  const files = Array.isArray(stacks.files) ? stacks.files : [];
+function publishProductFiles(plan) {
   let published = 0;
-  const ensureInside = (root, candidate) => {
-    const resolved = resolve(candidate);
-    if (resolved !== root && !resolved.startsWith(`${root}/`)) {
-      throw Object.assign(new Error('caminho escapa da raiz permitida'), {
-        code: 'files-path-escape',
-      });
-    }
-    return resolved;
-  };
-  const assertTree = (path) => {
-    const info = lstatSync(path);
-    if (info.isSymbolicLink()) {
-      throw Object.assign(new Error('symlink não é aceito na publicação'), {
-        code: 'files-symlink-refused',
-      });
-    }
-    if (info.isDirectory()) {
-      for (const entry of readdirSync(path)) assertTree(join(path, entry));
-      return;
-    }
-    if (!info.isFile()) {
-      throw Object.assign(new Error('tipo de arquivo não aceito na publicação'), {
-        code: 'files-type-refused',
-      });
-    }
-  };
-  for (const file of files) {
-    const source = ensureInside(tree, join(tree, file.source));
-    const target = ensureInside(volumesRoot, join(volumesRoot, file.target));
-    assertTree(source);
-    if (existsSync(target)) {
-      const existing = lstatSync(target);
-      if (existing.isSymbolicLink()) {
-        throw Object.assign(new Error('destino symlink não é aceito'), {
-          code: 'files-symlink-refused',
-        });
-      }
-    }
-    if (lstatSync(source).isDirectory()) {
+  for (const { source, target, directory } of plan) {
+    if (directory) {
       mkdirSync(target, { recursive: true });
       cpSync(source, target, { recursive: true, force: true, preserveTimestamps: true });
     } else {
@@ -511,7 +588,11 @@ function publishProductFiles(stacks, tree, volumesRoot) {
 /** Indica se algum destino declarado já existe antes do apply. */
 function hasExistingProductFiles(stacks, volumesRoot) {
   const files = Array.isArray(stacks.files) ? stacks.files : [];
-  return files.some((file) => existsSync(join(volumesRoot, file.target)));
+  const root = resolve(volumesRoot);
+  return files.some((file) => {
+    const target = resolve(root, file.target);
+    return target !== root && target.startsWith(`${root}/`) && existsSync(target);
+  });
 }
 
 /**
@@ -1109,6 +1190,25 @@ async function main(env) {
         return 1;
       };
 
+      // 0) O diretório operacional do Compose é validado antes de derivar
+      //    `volumes/` e antes de qualquer up: precisa ser absoluto e ficar
+      //    fora do workspace.
+      if (config.composeDir !== '') {
+        if (!isAbsolute(config.composeDir)) {
+          return refusePreUp('compose-dir-invalid', 'RELEASE_STACK_COMPOSE_DIR precisa ser absoluto');
+        }
+        const workspace = (env.GITHUB_WORKSPACE ?? '').replace(/\/+$/, '');
+        if (
+          workspace !== '' &&
+          (config.composeDir === workspace || config.composeDir.startsWith(`${workspace}/`))
+        ) {
+          return refusePreUp(
+            'compose-dir-invalid',
+            'RELEASE_STACK_COMPOSE_DIR precisa ficar fora do workspace',
+          );
+        }
+      }
+
       // 1) Planeja o merge antes de qualquer up; nada é escrito aqui.
       const previous = readCatalogText(config.catalogPath);
       if (!previous.ok) {
@@ -1166,10 +1266,17 @@ async function main(env) {
               'publicação sobre conteúdo existente exige backup-dir',
             );
           }
+          const ids = enabledIds(stacks);
+          if (ids.length === 0) {
+            return refusePreUp(
+              'backup-target-required',
+              'conteúdo existente exige ao menos um stack habilitado para backup',
+            );
+          }
           const backup = runBackup(
             config,
             tree,
-            enabledIds(stacks).map((id) => {
+            ids.map((id) => {
               const entry = stacks.stacks.find((item) => item.id === id);
               return { project: entry?.project ?? id, directory: volumesRoot };
             }),
@@ -1237,7 +1344,27 @@ async function main(env) {
         }
       }
 
-      // 4) A partir daqui um up é possível: a árvore passa a ser retida.
+      // 4) Valida origens/destinos e publica o conteúdo declarado antes de
+      //    qualquer up: falha aqui não inicia serviço, não grava recibo nem
+      //    resultado de sucesso, e a árvore ainda é descartada.
+      let publishedFiles = 0;
+      if (volumesRoot !== '') {
+        let filesPlan;
+        try {
+          filesPlan = validateProductFiles(stacks, tree, volumesRoot);
+        } catch (error) {
+          const safe = safeError(error, 'files-invalid', 'conteúdo declarado recusado');
+          return refusePreUp(safe.code, safe.message);
+        }
+        try {
+          publishedFiles = publishProductFiles(filesPlan);
+        } catch (error) {
+          const safe = safeError(error, 'files-publish-failed', 'falha ao publicar conteúdo declarado');
+          return refusePreUp(safe.code, safe.message);
+        }
+      }
+
+      // 5) A partir daqui um up é possível: a árvore passa a ser retida.
       staged.applyStarted = true;
       let applied;
       try {
@@ -1250,19 +1377,7 @@ async function main(env) {
         return incompleteApply(config, stacks, 'apply-failed', error);
       }
 
-      // 4.5) Publica o conteúdo declarado em `volumes/` depois do apply e
-      //      antes do recibo/verificação: arquivos não declarados e vizinhos
-      //      são preservados. Falha aqui não grava recibo, catálogo ou sucesso.
-      let publishedFiles = 0;
-      if (volumesRoot !== '') {
-        try {
-          publishedFiles = publishProductFiles(stacks, tree, volumesRoot);
-        } catch (error) {
-          return incompleteApply(config, stacks, 'files-publish-failed', error);
-        }
-      }
-
-      // 5) Com recibo habilitado, grava `applied` e encerra com verificação e
+      // 6) Com recibo habilitado, grava `applied` e encerra com verificação e
       //    catálogo pendentes; verify e escrita do catálogo não são chamados.
       if (receiptDir !== '') {
         try {
@@ -1296,7 +1411,7 @@ async function main(env) {
         return 0;
       }
 
-      // 6) Verifica somente o que foi realmente aplicado.
+      // 7) Verifica somente o que foi realmente aplicado.
       if (applied.applied.length > 0) {
         try {
           await api.verifyStackTargets({
@@ -1309,7 +1424,7 @@ async function main(env) {
         }
       }
 
-      // 6.5) Publica o Compose verificado no diretório operacional declarado.
+      // 7.5) Publica o Compose verificado no diretório operacional declarado.
       if (config.composeDir !== '') {
         try {
           for (const id of enabledIds(stacks)) {
@@ -1322,7 +1437,7 @@ async function main(env) {
         }
       }
 
-      // 6.6) Metadado da versão instalada: atômico e somente depois da
+      // 7.6) Metadado da versão instalada: atômico e somente depois da
       //      verificação local e do Compose, antes do catálogo. O modo recibo
       //      retorna acima, sem verificação local, e por isso não grava aqui.
       if (installedMetadata !== null) {
@@ -1333,7 +1448,7 @@ async function main(env) {
         }
       }
 
-      // 7) Só depois de aplicar e verificar o catálogo é gravado.
+      // 8) Só depois de aplicar e verificar o catálogo é gravado.
       try {
         api.writeStackCatalogAtomic(config.catalogPath, catalogPlan);
       } catch (error) {

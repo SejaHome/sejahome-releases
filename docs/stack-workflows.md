@@ -40,10 +40,13 @@ stacks:
     enabled: false
 ```
 
-`files` é opcional: publica conteúdo declarado em `volumes/<target>` depois do
-apply e antes do recibo, preservando arquivos locais não gerenciados; quando o
-destino já existe, exige `backup-dir`. `source` é o caminho dentro do artefato;
-`target` é relativo à raiz `volumes/` do produto.
+`files` é opcional: valida as origens e destinos e publica o conteúdo declarado
+em `volumes/<target>` antes do apply, preservando arquivos locais não
+gerenciados e mesclando árvores de forma aditiva (arquivos removidos do produto
+continuam publicados). Quando o destino já existe, exige `backup-dir` tomado
+antes da publicação. `source` é o caminho dentro do artefato; `target` é
+relativo à raiz `volumes/` do produto. A ordem é backup → validação →
+publicação → `up` → verificação → Compose → metadado → catálogo.
 
 | Campo | Obrigatório | Regra |
 | --- | --- | --- |
@@ -354,7 +357,7 @@ fases.
 | 3 | Preparar no destino | Árvore privada, reconferência do bundle, extração, resolução do env/profiles reais e render. |
 | 4 | Coletar | Somente com publicação de host: comandos e scripts temporários versionados coletam `ss` e Docker e normalizam. |
 | 5 | Comparar | Preflight puro sobre o lote completo e o inventário; lista todos os conflitos. |
-| 6 | Aplicar no destino | Somente em `apply`: IDs habilitados, mesmo render/contexto, script temporário versionado. |
+| 6 | Aplicar no destino | Somente em `apply`: valida origens/destinos de `files` e publica em `volumes/` antes do `up`, depois IDs habilitados, mesmo render/contexto, script temporário versionado. |
 | 7 | Verificar | Estado efetivo no destino a partir da mesma unidade. |
 | 8 | Atualizar catálogo | Escrita atômica no destino, somente depois da verificação. |
 | 9 | Liberar e limpar | `if: always()`: remove temporários e libera o lock com o comprovante, best effort. |
@@ -402,9 +405,15 @@ configuração inválida.
 Em `mode: check`, o step 5 aprovado encerra com resultado `ok: true`, sem
 catálogo, e o job sai com `0`. Em `mode: apply`, o step 6 reconfere que o render
 efetivo é o mesmo usado na comparação; se profiles, ambiente, projeto ou
-arquivos mudaram, falha antes de aplicar. Aplica somente os IDs habilitados, na
-mesma unidade verificada e com os mesmos argumentos do render; o step 7 verifica
-o estado final; só então o step 8 escreve o catálogo, se configurado.
+arquivos mudaram, falha antes de aplicar. Em seguida, ainda antes do `up,`
+valida origens e destinos de `files` (recusa origem inexistente, symlink na
+origem ou em qualquer componente do destino e tipo divergente) e publica o
+conteúdo declarado em `volumes/<target>`, mesclando de forma aditiva; depois
+aplica somente os IDs habilitados, na mesma unidade verificada e com os mesmos
+argumentos do render. O step 7 verifica o estado final, o Compose verificado é
+copiado, o metadado é gravado e só então o step 8 escreve o catálogo, se
+configurado. Falha de validação ou publicação antes do `up` não inicia serviço
+nem registra sucesso.
 
 Em qualquer falha, o job sai diferente de `0`, registra `ok: false` com códigos
 seguros e não escreve o catálogo. Não há rollback automático nem parada
