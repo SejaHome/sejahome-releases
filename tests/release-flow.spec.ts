@@ -145,6 +145,56 @@ test('promoção é bloqueada por commit, conteúdo, autorização, vencimento o
   assert.equal((await new HistoryStore(store, 'app').verify()).length, 1);
 });
 
+test('retry de MAIN devolve o final já registrado sem duplicar histórico', async () => {
+  const store = new MemoryStore();
+  const release = flow(store);
+  const candidate = await release.candidate({
+    version: '2026.12.01-rc01', sourceCommit: COMMIT, operationId: 'qa-1', artifacts: ARTIFACTS,
+  });
+  const request = {
+    candidateDigest: candidate.record.digest,
+    authorization: authorization(candidate.record.digest),
+    stable: stable(),
+    now: NOW,
+  };
+  const first = await release.promote(request);
+  const retry = await release.promote(request);
+  assert.equal(first.created, true);
+  assert.equal(retry.created, false);
+  assert.equal(retry.record.digest, first.record.digest);
+  assert.equal(retry.head.revision, first.head.revision);
+  await assert.rejects(release.promote({ ...request, now: new Date('2027-01-05T12:00:00.000Z') }),
+    ReleaseFlowError);
+  assert.equal((await new HistoryStore(store, 'app').verify()).length, 2);
+});
+
+test('mesma referência de autorização para pedido diferente é rejeitada', async () => {
+  const store = new MemoryStore();
+  const release = flow(store);
+  const candidate = await release.candidate({
+    version: '2026.12.01-rc01', sourceCommit: COMMIT, operationId: 'qa-1', artifacts: ARTIFACTS,
+  });
+  await release.promote({
+    candidateDigest: candidate.record.digest,
+    authorization: authorization(candidate.record.digest),
+    stable: stable(), now: NOW,
+  });
+  const other = await release.candidate({
+    version: '2026.12.01-rc02', sourceCommit: COMMIT, operationId: 'qa-2', artifacts: ARTIFACTS,
+  });
+  await assert.rejects(release.promote({
+    candidateDigest: other.record.digest,
+    authorization: authorization(other.record.digest),
+    stable: stable(), now: NOW,
+  }), ReleaseFlowError);
+  await assert.rejects(release.promote({
+    candidateDigest: candidate.record.digest,
+    authorization: authorization(candidate.record.digest),
+    stable: { ...stable(), version: '2026.12.02' }, now: NOW,
+  }), ReleaseFlowError);
+  assert.equal((await new HistoryStore(store, 'app').verify()).length, 3);
+});
+
 test('integra HistoryStore, S3ConditionalStore e validatePromotion no mesmo fluxo', async (t) => {
   const objects = new Map<string, { data: Buffer; etag: string }>();
   let serial = 0;

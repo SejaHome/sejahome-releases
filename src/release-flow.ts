@@ -11,6 +11,7 @@ import {
   sameArtifacts,
   type CommitResult,
   type HistoryArtifact,
+  type HistoryEvent,
   type HistoryRecord,
 } from './history.js';
 import {
@@ -37,6 +38,27 @@ export type PromotionInput = {
 
 export class ReleaseFlowError extends Error {
   override readonly name = 'ReleaseFlowError';
+}
+
+/** Identidade mínima (nome:digest) usada para reconhecer a mesma versão final. */
+function sameIdentity(
+  stored: readonly HistoryArtifact[],
+  stable: readonly { name: string; digest: string }[],
+): boolean {
+  const left = stored.map((artifact) => `${artifact.name}:${artifact.digest}`).sort();
+  const right = stable.map((artifact) => `${artifact.name}:${artifact.digest}`).sort();
+  return left.length === right.length && left.every((item, index) => item === right[index]);
+}
+
+/** Confere se a referência de autorização já registrada descreve exatamente este pedido. */
+function samePromotion(event: HistoryEvent, input: PromotionInput): boolean {
+  return event.kind === 'final-published'
+    && event.authorization?.reference === input.authorization.reference
+    && event.authorization.candidateDigest === input.candidateDigest
+    && event.version === input.stable.version
+    && event.sourceCommit === input.stable.commit
+    && sameArtifacts(event.artifacts, input.authorization.artifacts)
+    && sameIdentity(event.artifacts, input.stable.artifacts);
 }
 
 export class ReleaseFlow {
@@ -85,9 +107,23 @@ export class ReleaseFlow {
     });
   }
 
-  /** MAIN: valida a autorização contra o candidate e registra a versão final com os mesmos digests. */
+  /**
+   * MAIN: valida a autorização contra o candidate e registra a versão final com os mesmos digests.
+   *
+   * Idempotência é pela referência da autorização: uma repetição exata devolve
+   * o final já registrado sem criar revisão nova. A mesma referência usada para
+   * outro candidate, versão, commit ou conjunto de artefatos é conflito.
+   */
   async promote(input: PromotionInput): Promise<CommitResult> {
+    const operationId = `final:${digestOf({ reference: input.authorization.reference }).slice(7, 23)}`;
+    // Cursor lido antes do lookup: o CAS do commit usa o mesmo snapshot que
+    // originou a decisão; avanço concorrente falha fechado em vez de duplicar.
+    const head = await this.history.readHead();
     const chain = await this.history.verify();
+    const replay = chain.find((item) => item.operationId === operationId) ?? null;
+    if (replay && !samePromotion(replay, input)) {
+      throw new ReleaseFlowError('referência de autorização já usada por pedido divergente');
+    }
     const event = chain.find((item) => digestOf(item) === input.candidateDigest);
     if (!event) throw new ReleaseFlowError('candidate não pertence ao histórico confirmado');
     const candidate: HistoryRecord = { digest: input.candidateDigest, event };
@@ -102,11 +138,19 @@ export class ReleaseFlow {
     } catch (error) {
       throw new ReleaseFlowError(error instanceof Error ? error.message : 'promoção inválida');
     }
-    const head = await this.history.readHead();
-    if (!head) throw new ReleaseFlowError('histórico sem head');
+    if (replay) {
+      const current = await this.history.readHead();
+      if (!current) throw new ReleaseFlowError('histórico sem head para promoção já registrada');
+      return {
+        record: { digest: digestOf(replay), event: replay },
+        head: current.head,
+        etag: current.etag,
+        created: false,
+      };
+    }
     return this.history.commit({
-      expectedRevision: head.head.revision,
-      operationId: `final:${digestOf({ reference: input.authorization.reference }).slice(7, 23)}`,
+      expectedRevision: head?.head.revision ?? 0,
+      operationId,
       kind: 'final-published',
       version: plan.version,
       sourceCommit: input.stable.commit,
