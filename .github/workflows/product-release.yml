@@ -1,20 +1,28 @@
 name: Product release
 
 # Chamador central reutilizável do release de produto: planejamento standard
-# somente leitura (QA/MAIN). O produto entrega dados declarativos; a decisão de
-# versão/candidate e a base de runtime pertencem ao Releases, via
+# somente leitura (QA/MAIN) e, em QA, publicação do candidate pelo fluxo
+# central já provado (stack-candidate). O produto entrega dados declarativos; a
+# decisão de versão/candidate e a base de runtime pertencem ao Releases, via
 # cli/plan-standard-release.ts do platform-ref fixado.
 #
 # Estado desta preparação (DEV-000006/T05.01):
-# - O único trabalho é resolver, em leitura, versão/candidate e base de runtime.
-# - Não há build, apply, instalação, publicação, promoção, commit ou push de
-#   Git. Este YAML é preparação bloqueada por desenho: nenhum caminho aqui
-#   executa efeito externo.
+# - `plan` resolve, em leitura, versão/candidate e base de runtime e exporta
+#   `ref`, `version`, `based-on` e `image` derivados do JSON do CLI. As saídas
+#   são gravadas nas duas fases (qa e main); o gate de QA está no job
+#   `candidate`, não na gravação.
+# - `candidate` roda apenas quando `needs.plan.outputs.ref` é `qa` e delega ao
+#   reutilizável SejaHome/sejahome-releases/.github/workflows/stack-candidate.yml
+#   fixado no mesmo SHA de `platform-ref` usado pelo planejamento. O passo de
+#   plataforma do `plan` recusa `platform-ref` diferente desse SHA, para que o
+#   chamador nunca misture SHAs de planejamento e de candidate.
+# - Não há build, apply, instalação ou promoção; em MAIN nenhum candidate é
+#   chamado e o ref segue recusado fora de qa/main.
 # - `platform-ref` é SHA completo e imutável; branches, tags e `dev` não são
 #   aceitos. O ref da fase é derivado de github.ref (qa ou main) e `dev` é
 #   recusado.
-# - O secret é usado apenas para compor a credencial do passo de planejamento,
-#   pela variável SEJAHOME_RELEASES_CREDENTIAL; nunca é entrada, argumento,
+# - O secret é usado apenas para compor a credencial dos passos que executam a
+#   CLI, pela variável SEJAHOME_RELEASES_CREDENTIAL; nunca é entrada, argumento,
 #   saída ou log.
 
 on:
@@ -66,6 +74,11 @@ jobs:
     name: Planejamento standard (somente leitura)
     runs-on: [self-hosted, sejahome-runner]
     timeout-minutes: 20
+    outputs:
+      ref: ${{ steps.plan.outputs.ref }}
+      version: ${{ steps.plan.outputs.version }}
+      based-on: ${{ steps.plan.outputs['based-on'] }}
+      image: ${{ steps.plan.outputs.image }}
     steps:
       - name: Checkout do chamador
         uses: actions/checkout@v4
@@ -92,6 +105,7 @@ jobs:
           node-version: '22'
 
       - name: Planejar release standard
+        id: plan
         env:
           GITHUB_REF: ${{ github.ref }}
           PLATFORM_REF: ${{ inputs['platform-ref'] }}
@@ -131,6 +145,11 @@ jobs:
             || fail 'checkout da plataforma não é um repositório Git'
           [ "$platform_head" = "$PLATFORM_REF" ] \
             || fail 'checkout da plataforma não corresponde ao platform-ref informado'
+          # SHA fixado do reutilizável stack-candidate.yml no job `candidate`.
+          # Planejamento e candidate precisam usar o mesmo SHA; mude os dois juntos.
+          pinned_ref=ed7030ee7dc8594a88ed08ff04bbfcc4fbf28a29
+          [ "$PLATFORM_REF" = "$pinned_ref" ] \
+            || fail "platform-ref '$PLATFORM_REF' diverge do SHA fixado para o candidate ('$pinned_ref')"
           [ -f "$platform/cli/plan-standard-release.ts" ] \
             || fail 'CLI plan-standard-release.ts ausente no platform-ref'
 
@@ -178,5 +197,41 @@ jobs:
           fi
 
           printf 'product-release: planejando %s no commit %s (data %s)\n' \
-            "$ref" "$commit" "$today"
-          "$platform/node_modules/.bin/tsx" "${args[@]}"
+            "$ref" "$commit" "$today" >&2
+          # O JSON do CLI é a única fonte das saídas; o aviso de progresso vai
+          # para stderr para não contaminar o stdout capturado.
+          plan_json=$("$platform/node_modules/.bin/tsx" "${args[@]}")
+          printf '%s\n' "$plan_json"
+
+          [ -n "${GITHUB_OUTPUT:-}" ] || fail 'GITHUB_OUTPUT ausente'
+          plan_field() {
+            jq -er "$1 | strings" <<<"$plan_json" 2>/dev/null \
+              || fail "campo $1 ausente ou não textual no JSON do planejamento"
+          }
+          output() {
+            case "${2:-}" in
+              '') fail "saída $1 ausente no JSON do planejamento" ;;
+              *[[:space:]]*) fail "saída $1 contém espaço, controle ou quebra de linha" ;;
+            esac
+            printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+          }
+          output ref "$(plan_field '.resolution.ref')"
+          output version "$(plan_field '.resolution.version')"
+          output based-on "$(plan_field '.runtimeBasis.basedOn')"
+          output image "$(plan_field '.runtimeBasis.image')"
+
+  candidate:
+    name: Candidate de stack (QA)
+    needs: plan
+    # QA apenas: MAIN resolvido no plano não publica candidate.
+    if: needs.plan.outputs.ref == 'qa'
+    # Mesmo SHA fixado do passo de plataforma do `plan`; mude os dois juntos.
+    uses: SejaHome/sejahome-releases/.github/workflows/stack-candidate.yml@ed7030ee7dc8594a88ed08ff04bbfcc4fbf28a29
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      image: ${{ needs.plan.outputs.image }}
+      based-on: ${{ needs.plan.outputs['based-on'] }}
+      platform-ref: ${{ inputs['platform-ref'] }}
+      target-ref: ''
+    secrets:
+      releases-credential: ${{ secrets.releases-credential }}
