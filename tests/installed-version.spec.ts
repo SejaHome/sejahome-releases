@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -15,8 +16,10 @@ import { test } from 'node:test';
 import {
   InstalledVersionError,
   formatInstalledLabel,
+  initializeDevVersion,
   publicInstalledVersion,
   readInstalledVersion,
+  resolveDevVersion,
   updateDevReference,
   validateInstalledVersion,
   writeInstalledVersion,
@@ -57,7 +60,7 @@ function dev(overrides: Partial<InstalledVersion> = {}): InstalledVersion {
   return {
     schema: 1,
     environment: 'dev',
-    version: null,
+    version: '2026.12.09+dev',
     commit: COMMIT,
     artifacts: [{ name: 'bundle', digest: DIGEST }],
     installedAt: INSTALLED_AT,
@@ -79,15 +82,18 @@ function assertTempFree(file: string): void {
   assert.deepEqual(entries.filter((entry) => entry.endsWith('.tmp')), []);
 }
 
-test('valida a identidade por ambiente e deriva o rótulo visual sem gravar +dev', () => {
+test('valida a identidade DEV CalVer e deriva o rótulo sem duplicar +dev', () => {
   const devValue = validateInstalledVersion(dev());
-  assert.equal(devValue.version, null);
+  assert.equal(devValue.version, '2026.12.09+dev');
   assert.equal(devValue.devReference?.version, '2026.12.03-rc08');
-  assert.equal(formatInstalledLabel(devValue, 'AYHA'), 'AYHA-DEV 2026.12.03-rc08+dev');
-  assert.ok(!JSON.stringify(devValue).includes('+dev'));
+  assert.equal(formatInstalledLabel(devValue, 'AYHA'), 'AYHA-DEV 2026.12.09+dev');
+  assert.ok(JSON.stringify(devValue).includes('"version":"2026.12.09+dev"'));
 
-  const withoutOfficial = validateInstalledVersion({ ...dev(), devReference: null });
-  assert.equal(formatInstalledLabel(withoutOfficial, 'AYHA'), 'AYHA-DEV');
+  const legacy = validateInstalledVersion({ ...dev(), version: null });
+  assert.equal(formatInstalledLabel(legacy, 'AYHA'), 'AYHA-DEV 2026.12.03-rc08+dev');
+
+  const withoutVersion = validateInstalledVersion({ ...dev(), version: null, devReference: null });
+  assert.equal(formatInstalledLabel(withoutVersion, 'AYHA'), 'AYHA-DEV');
 
   const qaValue = validateInstalledVersion(qa());
   assert.equal(formatInstalledLabel(qaValue, 'AYHA'), 'AYHA-QA 2026.12.03-rc08');
@@ -105,7 +111,7 @@ test('projeção pública é estável e não expõe digests, caminhos ou instala
   assert.deepEqual(publicInstalledVersion(devValue), {
     schema: 1,
     environment: 'dev',
-    version: null,
+    version: '2026.12.09+dev',
     commit: COMMIT,
     devReference: '2026.12.03-rc08',
   });
@@ -114,7 +120,7 @@ test('projeção pública é estável e não expõe digests, caminhos ou instala
   assert.deepEqual(publicInstalledVersion(withoutOfficial), {
     schema: 1,
     environment: 'dev',
-    version: null,
+    version: '2026.12.09+dev',
     commit: COMMIT,
   });
 
@@ -145,11 +151,15 @@ test('projeção pública é estável e não expõe digests, caminhos ou instala
   assert.ok(!serialized.includes('installedAt'));
 });
 
-test('recusa sufixo +dev, identidade curta e cruzamento entre versão e ambiente', () => {
+test('recusa versão fora do formato do ambiente, identidade curta e cruzamentos', () => {
   const invalid: unknown[] = [
     { ...dev(), version: '2026.12.03-rc08' },
+    { ...dev(), version: '2026.12.03' },
     { ...dev(), version: '2026.12.03-rc08+dev' },
+    { ...dev(), version: '2026.12.9+dev' },
+    { ...dev(), version: '2026.13.01+dev' },
     { ...qa(), version: '2026.12.03-rc08+dev' },
+    { ...qa(), version: '2026.12.11+dev' },
     { ...qa(), version: '2026.12.03' },
     { ...qa(), environment: 'prod', version: '2026.12.03-rc08' },
     { ...qa(), environment: 'qa', version: null },
@@ -214,18 +224,19 @@ test('referência DEV preserva a identidade instalada e não vira identidade', (
   const updated = updateDevReference(file, reference);
   const reread = readInstalledVersion(file);
 
-  assert.equal(updated.version, null);
+  assert.equal(updated.version, '2026.12.09+dev');
   assert.equal(reread.version, initial.version);
   assert.equal(reread.commit, initial.commit);
   assert.deepEqual(reread.artifacts, initial.artifacts);
   assert.equal(reread.installedAt, initial.installedAt);
   assert.deepEqual(reread.devReference, reference);
-  assert.equal(formatInstalledLabel(reread, 'AYHA'), 'AYHA-DEV 2026.12.03+dev');
+  assert.equal(formatInstalledLabel(reread, 'AYHA'), 'AYHA-DEV 2026.12.09+dev');
   assertTempFree(file);
 
   const cleared = updateDevReference(file, null);
+  assert.equal(cleared.version, initial.version);
   assert.equal(cleared.commit, initial.commit);
-  assert.equal(formatInstalledLabel(cleared, 'AYHA'), 'AYHA-DEV');
+  assert.equal(formatInstalledLabel(cleared, 'AYHA'), 'AYHA-DEV 2026.12.09+dev');
 });
 
 test('referência DEV é recusada em QA sem alterar o metadata real', () => {
@@ -281,4 +292,52 @@ test('falha de rename limpa o temporário e preserva o destino', () => {
   assert.equal(readFileSync(join(target, 'sentinel'), 'utf8'), 'preservado');
   assert.deepEqual(readdirSync(dir), ['version.json']);
   assertTempFree(target);
+});
+
+test('inicializa a versão DEV pela data UTC e preserva +dev entre publicações', () => {
+  const first = new Date('2026-12-11T23:30:00.000Z');
+  const nextDay = new Date('2026-12-12T01:00:00.000Z');
+
+  assert.equal(initializeDevVersion(first), '2026.12.11+dev');
+  assert.equal(initializeDevVersion(nextDay), '2026.12.12+dev');
+  assert.equal(resolveDevVersion(null, nextDay), '2026.12.12+dev');
+  assert.equal(resolveDevVersion('2026.12.11+dev', nextDay), '2026.12.11+dev');
+  assert.equal(
+    resolveDevVersion('2026.12.09', nextDay),
+    '2026.12.12+dev',
+    'versão legada sem +dev é reinicializada pela data UTC',
+  );
+  assert.throws(() => initializeDevVersion(new Date('inválida')), InstalledVersionError);
+});
+
+test('primeira publicação local sem version.json anterior inicializa a identidade DEV', () => {
+  const dir = tempDir();
+  const file = fileIn(dir);
+  assert.equal(existsSync(file), false);
+
+  const date = new Date('2026-12-11T09:00:00.000Z');
+  const previous = existsSync(file) ? readInstalledVersion(file) : null;
+  const initial = writeInstalledVersion(file, {
+    ...dev(),
+    version: resolveDevVersion(previous?.version ?? null, date),
+    devReference: null,
+  });
+
+  assert.equal(initial.version, '2026.12.11+dev');
+  assert.equal(readInstalledVersion(file).version, '2026.12.11+dev');
+  assertTempFree(file);
+
+  const later = new Date('2026-12-12T09:00:00.000Z');
+  const republished = writeInstalledVersion(file, {
+    ...initial,
+    commit: 'f'.repeat(40),
+    artifacts: [{ name: 'image', digest: `sha256:${'9'.repeat(64)}` }],
+    installedAt: '2026-12-12T09:00:00Z',
+    version: resolveDevVersion(initial.version, later),
+  });
+
+  assert.equal(republished.version, '2026.12.11+dev', 'preserva a versão da primeira publicação');
+  assert.equal(republished.commit, 'f'.repeat(40));
+  assert.deepEqual(republished.artifacts, [{ name: 'image', digest: `sha256:${'9'.repeat(64)}` }]);
+  assertTempFree(file);
 });

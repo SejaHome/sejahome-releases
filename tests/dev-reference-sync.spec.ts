@@ -126,7 +126,7 @@ function dev(overrides: Partial<InstalledVersion> = {}): InstalledVersion {
   return {
     schema: 1,
     environment: 'dev',
-    version: null,
+    version: '2026.12.10+dev',
     commit: LOCAL_COMMIT,
     artifacts: [{ name: 'bundle', digest: LOCAL_DIGEST }],
     installedAt: INSTALLED_AT,
@@ -306,11 +306,11 @@ test('após candidate grava a referência no worker e repetição fica inalterad
   const value = metadata.value;
   assert.ok(value !== null);
   assert.equal(value.commit, LOCAL_COMMIT);
-  assert.equal(value.version, null);
+  assert.equal(value.version, '2026.12.10+dev');
   assert.deepEqual(value.artifacts, [{ name: 'bundle', digest: LOCAL_DIGEST }]);
   assert.equal(value.devReference?.version, '2026.12.10-rc08');
   assert.equal(value.devReference?.commit, CANDIDATE_COMMIT);
-  assert.equal(formatInstalledLabel(value, 'APP'), 'APP-DEV 2026.12.10-rc08+dev');
+  assert.equal(formatInstalledLabel(value, 'APP'), 'APP-DEV 2026.12.10+dev');
 
   const again = await synchronizeDevReferences({
     product: PRODUCT,
@@ -506,13 +506,13 @@ test('adaptador de arquivo usa installed-version e preserva identidade; QA é re
 
   const reread = readInstalledVersion(file);
   assert.equal(reread.environment, 'dev');
-  assert.equal(reread.version, null);
+  assert.equal(reread.version, '2026.12.10+dev');
   assert.equal(reread.commit, LOCAL_COMMIT);
   assert.deepEqual(reread.artifacts, [{ name: 'bundle', digest: LOCAL_DIGEST }]);
   assert.equal(reread.installedAt, INSTALLED_AT);
   assert.equal(reread.devReference?.version, '2026.12.10-rc08');
   assert.equal(reread.devReference?.commit, CANDIDATE_COMMIT);
-  assert.equal(formatInstalledLabel(reread, 'APP'), 'APP-DEV 2026.12.10-rc08+dev');
+  assert.equal(formatInstalledLabel(reread, 'APP'), 'APP-DEV 2026.12.10+dev');
 
   writeInstalledVersion(file, qa());
   const before = readFileSync(file, 'utf8');

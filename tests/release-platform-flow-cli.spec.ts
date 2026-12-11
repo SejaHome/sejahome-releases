@@ -138,7 +138,7 @@ function makeDevWorker(lock: DestinationLock): {
   writeInstalledVersion(file, {
     schema: 1,
     environment: 'dev',
-    version: null,
+    version: '2026.12.11+dev',
     commit: DEV_COMMIT,
     artifacts: [{ name: 'runtime', digest: DEV_RUNTIME_DIGEST }],
     installedAt: '2026-12-10T10:00:00Z',

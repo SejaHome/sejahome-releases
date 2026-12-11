@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sejahome.local/schemas/installed-version.schema.json",
   "title": "Metadados da versão instalada SejaHome",
-  "description": "data/<repo>/config/version.json. Registra a identidade efetiva instalada, separada da referência DEV. O ambiente e a versão são campos independentes; sufixos de exibição como +dev nunca pertencem aos dados.",
+  "description": "data/<repo>/config/version.json. Registra a identidade efetiva instalada. Em DEV a versão é CalVer local `YYYY.MM.DD+dev`, inicializada pela data UTC na primeira publicação local e preservada nas seguintes; `null` permanece aceito apenas para metadados DEV anteriores à inicialização. Ambientes oficiais (qa, prod) mantêm as versões oficiais (candidate/final), sem sufixo +dev. `devReference` só existe em DEV e guarda a última publicação oficial (versão oficial, commit e artefatos), sem alterar a identidade DEV.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "environment", "version", "commit", "artifacts"],
@@ -12,7 +12,8 @@
     "version": {
       "anyOf": [
         { "type": "null" },
-        { "$ref": "#/$defs/officialVersion" }
+        { "$ref": "#/$defs/officialVersion" },
+        { "$ref": "#/$defs/devVersion" }
       ]
     },
     "commit": { "$ref": "#/$defs/commit" },
@@ -32,7 +33,14 @@
         "required": ["environment"]
       },
       "then": {
-        "properties": { "version": { "type": "null" } }
+        "properties": {
+          "version": {
+            "anyOf": [
+              { "type": "null" },
+              { "$ref": "#/$defs/devVersion" }
+            ]
+          }
+        }
       }
     },
     {
@@ -70,6 +78,10 @@
     "candidateVersion": {
       "type": "string",
       "pattern": "^[0-9]{4}\\.(0[1-9]|1[0-2])\\.(0[1-9]|[1-9][0-9])-rc(0[1-9]|[1-9][0-9])$"
+    },
+    "devVersion": {
+      "type": "string",
+      "pattern": "^[0-9]{4}\\.(0[1-9]|1[0-2])\\.(0[1-9]|[1-9][0-9])\\+dev$"
     },
     "officialVersion": {
       "anyOf": [

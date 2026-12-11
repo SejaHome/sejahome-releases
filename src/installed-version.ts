@@ -1,11 +1,20 @@
 /**
  * Metadados da versão instalada (`data/<repo>/config/version.json`).
  *
- * A identidade instalada é composta por ambiente, versão oficial, commit
- * completo e digests completos. O ambiente não é inferido da versão e a
- * referência DEV não se confunde com a identidade: em DEV a versão instalada é
- * `null` e a última release oficial fica em `devReference`, sem `+dev` nos
- * dados. O rótulo visual (`+dev`, `-DEV`, `-QA`) é derivado apenas na leitura.
+ * A identidade instalada é composta por ambiente, versão, commit completo e
+ * digests completos. O ambiente não é inferido da versão.
+ *
+ * - DEV: a versão é CalVer local `YYYY.MM.DD+dev`, inicializada pela data UTC
+ *   na primeira publicação local (`initializeDevVersion`) e preservada nas
+ *   publicações seguintes (`resolveDevVersion`). `null` remanesce aceito apenas
+ *   em metadados DEV anteriores a essa inicialização.
+ * - QA/PROD: a versão é oficial (candidate/final), no formato vigente e sem
+ *   `+dev`.
+ *
+ * `devReference` existe só em DEV e guarda a última publicação oficial
+ * conhecida (versão oficial, commit e artefatos); publicações oficiais a
+ * atualizam sem alterar a identidade DEV. O rótulo visual (`+dev`, `-DEV`,
+ * `-QA`) é derivado na leitura e nunca duplica o sufixo já gravado.
  *
  * A leitura é dinâmica: nenhum cache ou inode é mantido entre chamadas. A
  * escrita grava um temporário no mesmo diretório e substitui por `rename`
@@ -50,7 +59,11 @@ export type DevReference = {
 export type InstalledVersion = {
   readonly schema: 1;
   readonly environment: InstallEnvironment;
-  /** Versão oficial instalada. Em DEV é `null`: a oficial é apenas referência. */
+  /**
+   * Versão da identidade instalada. Em DEV é CalVer local `YYYY.MM.DD+dev`
+   * (ou `null` em metadado anterior à inicialização); em QA/PROD é a versão
+   * oficial instalada.
+   */
   readonly version: string | null;
   readonly commit: string;
   readonly artifacts: readonly InstalledArtifact[];
@@ -76,6 +89,38 @@ const validateSchema: ValidateFunction = ajv.compile(
   JSON.parse(readFileSync(resolve(schemaRoot, 'installed-version.schema.json'), 'utf8')) as object,
 );
 
+/** CalVer local da identidade DEV: `YYYY.MM.DD+dev`. */
+const DEV_VERSION_PATTERN = /^[0-9]{4}\.(0[1-9]|1[0-2])\.(0[1-9]|[1-9][0-9])\+dev$/;
+
+/** Indica se `version` é uma versão local DEV no formato `YYYY.MM.DD+dev`. */
+export function isDevVersion(version: string): boolean {
+  return DEV_VERSION_PATTERN.test(version);
+}
+
+/**
+ * Inicializa a versão DEV a partir da data UTC. É a primeira publicação local
+ * que chama esta função; não há valor fixo nem consulta a GitHub.
+ */
+export function initializeDevVersion(date: Date): string {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    throw new InstalledVersionError('installed-version', [
+      'data inválida para inicializar a versão DEV',
+    ]);
+  }
+  return `${date.toISOString().slice(0, 10).replaceAll('-', '.')}+dev`;
+}
+
+/**
+ * Resolve a versão DEV de uma nova publicação local: preserva a versão
+ * `+dev` já existente e inicializa pela data UTC apenas quando ainda não há
+ * versão (primeira publicação ou metadado legado com `version` nula).
+ */
+export function resolveDevVersion(previous: string | null, date: Date): string {
+  return previous !== null && isDevVersion(previous)
+    ? previous
+    : initializeDevVersion(date);
+}
+
 export function validateInstalledVersion(
   raw: unknown,
   options: InstalledVersionOptions = {},
@@ -87,14 +132,21 @@ export function validateInstalledVersion(
 
   const value = raw as InstalledVersion;
   const issues: string[] = [];
-  if (JSON.stringify(value).includes('+dev')) {
-    issues.push('metadata não aceita sufixo +dev; guarde a base oficial e derive o rótulo de exibição');
-  }
-  if (value.environment === 'dev' && value.version !== null) {
-    issues.push('environment dev exige version null; a oficial pertence a devReference, não à identidade');
-  }
-  if (value.environment !== 'dev' && value.devReference != null) {
-    issues.push('devReference só existe em environment dev');
+  if (value.environment === 'dev') {
+    if (value.version !== null && !isDevVersion(value.version)) {
+      issues.push(
+        'environment dev exige versão local YYYY.MM.DD+dev (ou null apenas antes da inicialização)',
+      );
+    }
+  } else {
+    if (value.version === null) {
+      issues.push(`environment ${value.environment} exige versão oficial instalada`);
+    } else if (isDevVersion(value.version)) {
+      issues.push('sufixo +dev pertence apenas à identidade DEV; ambientes oficiais usam versão oficial');
+    }
+    if (value.devReference != null) {
+      issues.push('devReference só existe em environment dev');
+    }
   }
   if (issues.length > 0) {
     throw new InstalledVersionError(label, issues);
@@ -212,10 +264,13 @@ export function publicInstalledVersion(value: InstalledVersion): PublicInstalled
 
 /**
  * Rótulo visual. Exemplos:
- * - DEV com oficial: `AYHA-DEV 2026.12.03-rc08+dev`
- * - DEV sem oficial: `AYHA-DEV`
+ * - DEV inicializado: `AYHA-DEV 2026.12.11+dev`
+ * - DEV legado, só com oficial: `AYHA-DEV 2026.12.03-rc08+dev`
+ * - DEV sem versão nem oficial: `AYHA-DEV`
  * - QA: `AYHA-QA 2026.12.03-rc08`
  * - PROD: `AYHA 2026.12.03`
+ *
+ * O sufixo `+dev` já pertence à versão DEV gravada; o rótulo não o duplica.
  */
 export function formatInstalledLabel(value: InstalledVersion, product: string): string {
   const name = product.trim();
@@ -223,6 +278,9 @@ export function formatInstalledLabel(value: InstalledVersion, product: string): 
     throw new InstalledVersionError('version.json', ['produto obrigatório para exibição']);
   }
   if (value.environment === 'dev') {
+    if (value.version !== null) {
+      return `${name}-DEV ${value.version}`;
+    }
     const base = value.devReference?.version ?? null;
     return base === null ? `${name}-DEV` : `${name}-DEV ${base}+dev`;
   }

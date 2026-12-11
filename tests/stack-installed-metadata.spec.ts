@@ -349,7 +349,7 @@ test('projeção oficial DEV expõe devReference sem digests nem caminhos', () =
   const metadata = validateInstalledVersion({
     schema: 1,
     environment: 'dev',
-    version: null,
+    version: '2026.12.10+dev',
     commit: COMMIT,
     artifacts: ARTIFACTS,
     installedAt: '2026-12-10T00:00:00Z',
@@ -364,7 +364,7 @@ test('projeção oficial DEV expõe devReference sem digests nem caminhos', () =
   assert.deepEqual(JSON.parse(plan.bytes.toString('utf8')), {
     schema: 1,
     environment: 'dev',
-    version: null,
+    version: '2026.12.10+dev',
     commit: COMMIT,
     devReference: '2026.12.03-rc02',
   });

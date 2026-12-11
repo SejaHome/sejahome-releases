@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import {
   publicInstalledVersion,
   readInstalledVersion,
+  resolveDevVersion,
   validateInstalledVersion,
   writeInstalledVersion,
 } from '../src/installed-version.js';
@@ -34,10 +35,13 @@ try {
     if (previous && !previous.isFile()) throw new Error('metadado anterior não é arquivo regular');
     const old = previous ? readInstalledVersion(second) : undefined;
     if (old && old.environment !== 'dev') throw new Error('metadado anterior não é DEV');
+    const now = new Date();
+    // Primeira publicação local inicializa a versão pela data UTC; as seguintes
+    // preservam o `+dev` existente. Commit e artefatos mudam a cada publicação.
     emit(validateInstalledVersion({
-      schema: 1, environment: 'dev', version: null, commit,
+      schema: 1, environment: 'dev', version: resolveDevVersion(old?.version ?? null, now), commit,
       artifacts: [{ name: 'image', digest: image }, { name: 'content', digest: content }, { name: 'compose', digest: compose }],
-      installedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      installedAt: now.toISOString().replace(/\.\d{3}Z$/, 'Z'),
       ...(old?.devReference === undefined ? {} : { devReference: old.devReference }),
     }));
   } else if (mode === 'public' && first) {
