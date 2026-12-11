@@ -6,6 +6,9 @@
  * versão/candidate para `qa` ou `main` sobre a cadeia verificada, e
  * `resolveRuntimeBasis` deriva `basedOn`/imagem do candidate existente e do
  * manifesto RC (replay) ou de exceções explícitas (`--based-on`/`--image`).
+ * Em QA novo sem exceção, deriva `basedOn` do manifesto RC mais recente da
+ * mesma linhagem e reutiliza a imagem desse RC apenas quando o Git local prova
+ * que o runtime do commit auditado é idêntico ao do commit de origem do RC.
  * Nada aqui grava, publica, promove, constrói imagem ou aplica destino.
  *
  * A credencial do transporte condicional nunca é argumento nem log: vem de
@@ -37,12 +40,15 @@ import {
   type ConditionalStore,
   type HistoryRecord,
 } from '../src/history.js';
+import type { ReleaseManifest } from '../src/manifest.js';
+import { validateManifest } from '../src/manifest.js';
 import {
   MainSourceSelectionError,
   selectMainSourceCommit,
 } from '../src/main-source-selection.js';
 import { readIdentity } from '../src/product.js';
 import { rcManifestKey } from '../src/rc-manifest.js';
+import { runtimeEquivalent, RuntimeEquivalenceError } from '../src/runtime-equivalence.js';
 import {
   resolveRuntimeBasis,
   type RuntimeBasis,
@@ -53,6 +59,7 @@ import {
   type StandardRef,
   type StandardResolution,
 } from '../src/standard-resolution.js';
+import { compareVersions, parseVersion } from '../src/version.js';
 
 const CREDENTIAL_ENV = 'SEJAHOME_RELEASES_CREDENTIAL';
 
@@ -85,6 +92,10 @@ Opções:
 Não grava, não publica, não promove e não aplica. Em replay de candidate
 existente, base e imagem vêm do histórico e do manifesto RC lido pela chave
 \`manifests/<produto>/<versão>/release.yaml\`; --based-on/--image são recusados.
+Em QA novo sem --based-on/--image, o basedOn vem do manifesto RC mais recente
+da mesma linhagem (prefixo YYYY.MM.DD) e a imagem desse RC só é reutilizada se
+o runtime do commit auditado for idêntico ao da origem do RC no Git local; sem
+essa prova, a falta continua exigindo exceção explícita.
 Em MAIN automática (sem --candidate-digest), commit diferente do sourceCommit
 do candidate exige ancestralidade e igualdade de árvore no Git local; o head do
 histórico nunca é escolhido implicitamente.
@@ -160,14 +171,15 @@ function standardRef(value: string): StandardRef {
 }
 
 /**
- * Lê o manifesto RC já publicado pela chave canônica do produto/versão. O
- * replay não inventa base nem imagem: sem o objeto, a decisão falha fechada.
+ * Lê o manifesto RC já publicado pela chave canônica do produto/versão.
+ * `undefined` quando o objeto não existe; falha de transporte e YAML inválido
+ * continuam sendo erro. O replay usa `readRcManifest` e não aceita ausência.
  */
-async function readRcManifest(
+async function fetchRcManifest(
   transport: ConditionalStore,
   product: string,
   version: string,
-): Promise<unknown> {
+): Promise<unknown | undefined> {
   const key = rcManifestKey(product, version);
   let stored;
   try {
@@ -179,11 +191,7 @@ async function readRcManifest(
       }`,
     );
   }
-  if (stored === null) {
-    throw new PlanStandardReleaseError(
-      `manifesto RC ausente em ${key}; replay exige o manifesto já publicado`,
-    );
-  }
+  if (stored === null) return undefined;
   try {
     return parseYaml(stored.data.toString('utf8')) as unknown;
   } catch (error) {
@@ -194,6 +202,156 @@ async function readRcManifest(
     );
   }
 }
+
+/** Replay exige o manifesto já publicado: ausência falha fechada. */
+async function readRcManifest(
+  transport: ConditionalStore,
+  product: string,
+  version: string,
+): Promise<unknown> {
+  const manifest = await fetchRcManifest(transport, product, version);
+  if (manifest === undefined) {
+    throw new PlanStandardReleaseError(
+      `manifesto RC ausente em ${rcManifestKey(product, version)}; `
+        + 'replay exige o manifesto já publicado',
+    );
+  }
+  return manifest;
+}
+
+/** Linha de versão `YYYY.MM.NN`, comum a todas as RCs da mesma linhagem. */
+function versionLine(value: string): string {
+  const parsed = parseVersion(value);
+  return `${parsed.year}.${String(parsed.month).padStart(2, '0')}`
+    + `.${String(parsed.sequence).padStart(2, '0')}`;
+}
+
+type DerivedRuntime = {
+  readonly basedOn?: string;
+  readonly image?: string;
+};
+
+/** RCs do histórico da mesma linhagem, da mais recente para a mais antiga. */
+function lineageCandidates(
+  records: readonly HistoryRecord[],
+  version: string,
+): readonly HistoryRecord[] {
+  const line = versionLine(version);
+  return records
+    .filter((record) => record.event.kind === 'candidate-published'
+      && record.event.version !== version
+      && versionLine(record.event.version) === line)
+    .sort((left, right) => (
+      compareVersions(right.event.version, left.event.version)
+      || right.event.revision - left.event.revision
+    ));
+}
+
+/** O manifesto RC precisa descrever exatamente os artefatos do candidate. */
+function assertRcManifestMatches(
+  manifest: ReleaseManifest,
+  record: HistoryRecord,
+): void {
+  const recorded = new Map<string, string>();
+  for (const artifact of record.event.artifacts) {
+    recorded.set(artifact.name, artifact.digest);
+  }
+  if (recorded.size !== record.event.artifacts.length) {
+    throw new PlanStandardReleaseError(
+      `RC ${record.event.version}: nomes de artefato repetidos`,
+    );
+  }
+  if (manifest.artifacts.length !== recorded.size) {
+    throw new PlanStandardReleaseError(
+      `manifesto RC ${record.event.version} deve descrever exatamente `
+        + 'os artefatos do candidate',
+    );
+  }
+  for (const artifact of manifest.artifacts) {
+    const digest = recorded.get(artifact.name);
+    if (digest === undefined) {
+      throw new PlanStandardReleaseError(
+        `manifesto RC ${record.event.version} contém artefato ausente no candidate: `
+          + artifact.name,
+      );
+    }
+    if (digest !== artifact.digest) {
+      throw new PlanStandardReleaseError(
+        `manifesto RC ${record.event.version} diverge o digest de ${artifact.name}: `
+          + `${artifact.digest} != ${digest}`,
+      );
+    }
+  }
+}
+
+/** Referência imutável do único artefato OCI da RC. */
+function runtimeImageOf(record: HistoryRecord): string {
+  const images = record.event.artifacts.filter((artifact) => artifact.kind === 'oci');
+  if (images.length !== 1) {
+    throw new PlanStandardReleaseError(
+      `RC ${record.event.version}: exige exatamente um artefato oci; `
+        + `encontrados ${images.length}`,
+    );
+  }
+  const image = images[0];
+  if (image === undefined) {
+    throw new PlanStandardReleaseError(`RC ${record.event.version}: artefato oci ausente`);
+  }
+  return `${image.name}@${image.digest}`;
+}
+
+/**
+ * Deriva `basedOn` e imagem de um RC já publicado na mesma linhagem.
+ *
+ * O `basedOn` vem do manifesto RC mais recente da linha `YYYY.MM.NN` do
+ * version resolvido. A imagem só é reutilizada quando o Git local prova que o
+ * runtime entre o commit auditado e o commit de origem desse RC é idêntico;
+ * sem essa prova, apenas o `basedOn` é devolvido e a falta de imagem continua
+ * exigindo exceção explícita a jusante.
+ */
+async function deriveLineageRuntime(input: {
+  readonly transport: ConditionalStore;
+  readonly repo: string;
+  readonly product: string;
+  readonly version: string;
+  readonly sourceCommit: string;
+  readonly records: readonly HistoryRecord[];
+}): Promise<DerivedRuntime | undefined> {
+  for (const record of lineageCandidates(input.records, input.version)) {
+    const raw = await fetchRcManifest(input.transport, input.product, record.event.version);
+    if (raw === undefined) continue;
+    const label = `manifesto RC ${input.product} ${record.event.version}`;
+    const manifest = validateManifest(raw, { label });
+    if (manifest.state !== 'rc') {
+      throw new PlanStandardReleaseError(`${label}: state deve ser rc; recebido ${manifest.state}`);
+    }
+    if (manifest.product !== input.product || manifest.version !== record.event.version
+      || manifest.commit !== record.event.sourceCommit) {
+      throw new PlanStandardReleaseError(`${label} diverge do candidate ${record.digest}`);
+    }
+    assertRcManifestMatches(manifest, record);
+    let image: string | undefined;
+    try {
+      const comparison = runtimeEquivalent({
+        repo: input.repo,
+        auditedCommit: input.sourceCommit,
+        originCommit: record.event.sourceCommit,
+      });
+      if (comparison.equivalent) image = runtimeImageOf(record);
+    } catch (error) {
+      if (error instanceof RuntimeEquivalenceError) {
+        throw new PlanStandardReleaseError(
+          `não foi possível provar equivalência de runtime com a RC `
+            + `${record.event.version}: ${error.message}`,
+        );
+      }
+      throw error;
+    }
+    return { basedOn: manifest.basedOn, ...(image === undefined ? {} : { image }) };
+  }
+  return undefined;
+}
+
 
 /**
  * Resolve a decisão standard e a base de runtime sem efeitos externos.
@@ -275,6 +433,20 @@ export async function planStandardRelease(
     ? await readRcManifest(deps.transport, input.product, resolution.version)
     : undefined;
 
+  // QA novo sem exceção: deriva da mesma linhagem antes de decidir. A imagem
+  // só entra com prova de runtime idêntico; o restante segue falhando fechado.
+  let derived: DerivedRuntime | undefined;
+  if (!hasCandidate && input.basedOn === undefined && input.image === undefined) {
+    derived = await deriveLineageRuntime({
+      transport: deps.transport,
+      repo: input.repo,
+      product: input.product,
+      version: resolution.version,
+      sourceCommit: resolution.sourceCommit,
+      records,
+    });
+  }
+
   const runtimeBasis = resolveRuntimeBasis({
     product: input.product,
     version: resolution.version,
@@ -284,6 +456,8 @@ export async function planStandardRelease(
       ? {}
       : { candidateDigest: resolution.candidateDigest }),
     ...(rcManifest === undefined ? {} : { rcManifest }),
+    ...(derived?.basedOn === undefined ? {} : { derivedBasedOn: derived.basedOn }),
+    ...(derived?.image === undefined ? {} : { derivedImage: derived.image }),
     ...(hasCandidate || (input.basedOn === undefined && input.image === undefined)
       ? {}
       : {

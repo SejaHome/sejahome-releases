@@ -13,6 +13,9 @@
  *   de equivalência de runtime (`overrides.equivalentRuntime`). Sem essa
  *   prova, imagem e `basedOn` precisam de exceção explícita
  *   (`overrides.image`/`overrides.basedOn`).
+ * - Candidate novo também aceita derivações já provadas pelo chamador
+ *   (`derivedBasedOn`/`derivedImage`), usadas somente quando não há override
+ *   algum e não há replay. A precedência de overrides e do replay não muda.
  */
 import {
   HISTORY_KINDS,
@@ -42,6 +45,8 @@ const INPUT_KEYS = [
   'candidateDigest',
   'rcManifest',
   'overrides',
+  'derivedBasedOn',
+  'derivedImage',
 ] as const;
 const OVERRIDE_KEYS = ['image', 'basedOn', 'equivalentRuntime'] as const;
 
@@ -73,10 +78,28 @@ export type RuntimeBasisInput = {
   /** Manifesto RC fornecido no replay da QA; objeto já parseado. */
   readonly rcManifest?: unknown;
   readonly overrides?: RuntimeBasisOverrides;
+  /**
+   * `basedOn` já derivado de um manifesto RC da mesma linhagem. Válido apenas
+   * para candidate novo sem override algum; validado como versão final.
+   */
+  readonly derivedBasedOn?: string;
+  /**
+   * Imagem já provada equivalente ao commit de origem do candidate novo.
+   * Válida apenas sem override algum; exige referência imutável.
+   */
+  readonly derivedImage?: string;
 };
 
-export type RuntimeBasisImageSource = 'candidate' | 'final' | 'override';
-export type RuntimeBasisBasedOnSource = 'rc-manifest' | 'history' | 'override';
+export type RuntimeBasisImageSource =
+  | 'candidate'
+  | 'final'
+  | 'override'
+  | 'runtime-equivalence';
+export type RuntimeBasisBasedOnSource =
+  | 'rc-manifest'
+  | 'history'
+  | 'override'
+  | 'lineage';
 
 export type RuntimeBasis = {
   readonly product: string;
@@ -321,18 +344,21 @@ function assertManifestArtifacts(
 
 type BasedOnDecision = {
   readonly version?: string;
-  readonly source?: 'history' | 'override';
+  readonly source?: 'history' | 'override' | 'lineage';
 };
 
 /**
- * Sem exceção, usa o maior `final-published` do histórico. Dois registros com
- * a mesma versão final tornam a decisão ambígua e exigem `overrides.basedOn`.
+ * Precedência: override explícito, derivação de linhagem já provada e, por
+ * fim, o maior `final-published` do histórico. Dois registros com a mesma
+ * versão final tornam a decisão ambígua e exigem `overrides.basedOn`.
  */
 function resolveBasedOn(
   records: readonly HistoryRecord[],
   override: string | undefined,
+  derived: string | undefined,
 ): BasedOnDecision {
   if (override !== undefined) return { version: override, source: 'override' };
+  if (derived !== undefined) return { version: derived, source: 'lineage' };
 
   const finals = records.filter((record) => record.event.kind === 'final-published');
   let latest: ReturnType<typeof parseVersion> | undefined;
@@ -399,6 +425,18 @@ export function resolveRuntimeBasis(input: unknown): RuntimeBasis {
   const sourceCommit = checkedCommit(text(raw.sourceCommit, 'entrada.sourceCommit', 40));
   const records = verifiedChain(raw.records, product);
   const overrides = parseOverrides(raw.overrides);
+  const derivedBasedOn = raw.derivedBasedOn === undefined
+    ? undefined
+    : finalVersion(
+        text(raw.derivedBasedOn, 'entrada.derivedBasedOn', 80),
+        'entrada.derivedBasedOn',
+      );
+  const derivedImage = raw.derivedImage === undefined
+    ? undefined
+    : parseImage(
+        text(raw.derivedImage, 'entrada.derivedImage', 512),
+        'entrada.derivedImage',
+      ).image;
   const candidateDigest = raw.candidateDigest === undefined
     ? undefined
     : checkedDigest(
@@ -479,10 +517,20 @@ export function resolveRuntimeBasis(input: unknown): RuntimeBasis {
     fail('manifesto RC só se aplica ao replay de um candidate já publicado');
   }
 
-  const basedOnDecision = resolveBasedOn(records, overrides.basedOn);
+  const derivedAllowed = Object.keys(overrides).length === 0;
+  const basedOnDecision = resolveBasedOn(
+    records,
+    overrides.basedOn,
+    derivedAllowed ? derivedBasedOn : undefined,
+  );
   let imageDecision: ParsedImage | undefined;
+  let imageSource: RuntimeBasisImageSource = 'final';
   if (overrides.image !== undefined) {
     imageDecision = parseImage(overrides.image, 'overrides.image');
+    imageSource = 'override';
+  } else if (derivedAllowed && derivedImage !== undefined) {
+    imageDecision = parseImage(derivedImage, 'entrada.derivedImage');
+    imageSource = 'runtime-equivalence';
   } else if (basedOnDecision.version !== undefined
     && overrides.equivalentRuntime === true) {
     imageDecision = imageFromFinal(records, basedOnDecision.version);
@@ -500,9 +548,6 @@ export function resolveRuntimeBasis(input: unknown): RuntimeBasis {
   if (basedOn === undefined || image === undefined) {
     throw new RuntimeBasisError('base de runtime inconsistente');
   }
-  const imageSource: RuntimeBasisImageSource = overrides.image !== undefined
-    ? 'override'
-    : 'final';
   return {
     product,
     version,
@@ -514,6 +559,10 @@ export function resolveRuntimeBasis(input: unknown): RuntimeBasis {
     replay: false,
     candidateDigest: null,
     imageSource,
-    basedOnSource: basedOnDecision.source === 'override' ? 'override' : 'history',
+    basedOnSource: basedOnDecision.source === 'override'
+      ? 'override'
+      : basedOnDecision.source === 'lineage'
+        ? 'lineage'
+        : 'history',
   };
 }
