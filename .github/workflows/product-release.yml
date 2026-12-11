@@ -1,0 +1,265 @@
+name: Product release
+
+# Chamador central reutilizável do release de produto: candidate em QA e, no
+# futuro, promoção autorizada em MAIN. O produto entrega dados declarativos; a
+# ordem, a versão e os artefatos pertencem ao Releases.
+#
+# Estado desta preparação (T05.01, marco "preparação do chamador"):
+# - `guard` confere fase, ref chamador e entradas e valida, com a plataforma
+#   fixada em `platform-ref`, o contrato do produto no ref QA.
+# - Depois de validar, a guarda nega qualquer execução real. O candidato só
+#   rodaria com a constante `PRODUCT_RELEASE_EXECUTION` aberta, o que exige
+#   alteração revisada deste arquivo (o corte), nunca input, secret, var ou
+#   environment do chamador.
+# - `promote` é recusado pela própria estrutura: não há ligação de promoção
+#   neste marco. A aprovação futura de promoção é a solicitação explícita do
+#   usuário ligada ao candidato homologado, sem environment protegido, revisor
+#   ou qualquer gate adicional no GitHub.
+#
+# Este fluxo não faz build, apply, instalação, promoção, commit, push de Git
+# nem publicação fora do candidato. O secret é repassado apenas ao
+# stack-candidate.yml; a guarda não o lê.
+
+on:
+  workflow_call:
+    secrets:
+      releases-credential:
+        description: >-
+          Credencial JSON da identidade operacional do Releases (accessKey e
+          secretKey). Entregue somente ao stack-candidate.yml, pela variável
+          SEJAHOME_RELEASES_CREDENTIAL; nunca é entrada, argumento, saída ou log.
+        required: true
+    inputs:
+      phase:
+        description: >-
+          Fase do ciclo: candidate (QA) ou promote (MAIN). Nesta preparação,
+          candidate é bloqueado pela trava e promote é recusado.
+        required: true
+        type: string
+      version:
+        description: >-
+          Versão estrita AAAA.MM.DD-rcNN em candidate; versão final AAAA.MM.DD
+          em promote.
+        required: true
+        type: string
+      image:
+        description: >-
+          Imagem já publicada e imutável, registry/repo@sha256:<64 hex>. O
+          fluxo não constrói nem envia imagem.
+        required: true
+        type: string
+      based-on:
+        description: >-
+          Base declarada do candidate, repassada como --based-on. Formato e
+          semântica pertencem à CLI do platform-ref.
+        required: true
+        type: string
+      platform-ref:
+        description: >-
+          SHA completo de 40 hex de SejaHome/sejahome-releases, contendo a CLI
+          central usada nesta revisão. Nunca v1, dev, qa, main ou tag.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # Trava de preparação. Constante do arquivo: nenhum input, secret, var ou
+  # environment do chamador a altera. Abrir exige alteração revisada deste
+  # workflow no corte autorizado.
+  PRODUCT_RELEASE_EXECUTION: locked
+
+jobs:
+  # Guarda central única: valida o contrato declarativo do produto no ref
+  # chamador e é a fonte da trava. O candidato depende dela; não existe job de
+  # promoção porque a fase promote é recusada antes de qualquer checkout.
+  guard:
+    name: Guarda central do contrato
+    runs-on: [self-hosted, sejahome-runner]
+    timeout-minutes: 20
+    outputs:
+      execution: ${{ steps.trava.outputs.execution }}
+    steps:
+      - name: Validar fase, ref chamador e entradas
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          PHASE: ${{ inputs.phase }}
+          VERSION: ${{ inputs.version }}
+          IMAGE: ${{ inputs.image }}
+          BASED_ON: ${{ inputs['based-on'] }}
+          PLATFORM_REF: ${{ inputs['platform-ref'] }}
+        run: |
+          set -euo pipefail
+          fail() {
+            printf 'product-release: %s\n' "$1" >&2
+            exit 1
+          }
+
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] \
+            || fail "github.sha inválido: '$GITHUB_SHA'"
+
+          case "$PHASE" in
+            candidate)
+              [ "$GITHUB_REF" = refs/heads/qa ] \
+                || fail "candidate exige github.ref refs/heads/qa; '$GITHUB_REF' recusado (MAIN, dev e tags não publicam candidato)"
+              [[ "$VERSION" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}-rc[0-9]{2}$ ]] \
+                || fail 'version de candidate inválida: use AAAA.MM.DD-rcNN'
+              ;;
+            promote)
+              [ "$GITHUB_REF" = refs/heads/main ] \
+                || fail "promote exige github.ref refs/heads/main; '$GITHUB_REF' recusado"
+              [[ "$VERSION" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$ ]] \
+                || fail 'version de promote inválida: use a versão final AAAA.MM.DD'
+              printf '::error::promote/MAIN recusado nesta preparação: este marco só prepara o candidato em QA; a promoção será ligada à solicitação explícita do usuário no candidato homologado, sem gate adicional no GitHub\n' >&2
+              exit 1
+              ;;
+            *)
+              fail "phase '$PHASE' inválido: use candidate ou promote"
+              ;;
+          esac
+
+          [[ "$IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] \
+            || fail 'image precisa ser referência imutável registry/repo@sha256:<64 hex>'
+          [ -n "$BASED_ON" ] || fail 'based-on é obrigatório'
+          [[ "$BASED_ON" =~ ^[A-Za-z0-9._:/@+-]{1,200}$ ]] \
+            || fail 'based-on inválido: use um token sem espaços, controles ou quebra de linha'
+          [[ "$PLATFORM_REF" =~ ^[0-9a-f]{40}$ ]] \
+            || fail 'platform-ref precisa ser SHA completo de 40 hex minúsculos; tags e branches não são aceitos'
+
+      - name: Checkout do ref QA do chamador
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Conferir checkout do chamador
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fail() {
+            printf 'product-release: %s\n' "$1" >&2
+            exit 1
+          }
+          actual=$(git rev-parse HEAD) \
+            || fail 'checkout do chamador não é um repositório Git'
+          [ "$actual" = "$GITHUB_SHA" ] \
+            || fail 'checkout do chamador não corresponde ao github.sha do run'
+          [ -f distribution.yaml ] \
+            || fail 'distribution.yaml ausente no ref chamador; o contrato do produto não pode ser validado'
+
+      - name: Checkout imutável da plataforma
+        uses: actions/checkout@v4
+        with:
+          repository: SejaHome/sejahome-releases
+          ref: ${{ inputs['platform-ref'] }}
+          path: .release-platform
+          persist-credentials: false
+
+      - name: Conferir plataforma
+        env:
+          PLATFORM_REF: ${{ inputs['platform-ref'] }}
+        run: |
+          set -euo pipefail
+          fail() {
+            printf 'product-release: %s\n' "$1" >&2
+            exit 1
+          }
+          [ -d .release-platform ] || fail 'checkout da plataforma ausente'
+          actual=$(git -C .release-platform rev-parse HEAD) \
+            || fail 'checkout da plataforma não é um repositório Git'
+          [ "$actual" = "$PLATFORM_REF" ] \
+            || fail 'checkout da plataforma não corresponde ao platform-ref informado'
+          [ -f .release-platform/cli/release-platform.ts ] \
+            || fail 'CLI central ausente no platform-ref; use o SHA consolidado'
+
+      - name: Preparar pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - name: Preparar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Instalar dependências da plataforma
+        working-directory: .release-platform
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --ignore-workspace
+
+      - name: Validar contrato do produto no ref QA
+        run: |
+          set -euo pipefail
+          fail() {
+            printf 'product-release: %s\n' "$1" >&2
+            exit 1
+          }
+          [ -x .release-platform/node_modules/.bin/tsx ] \
+            || fail 'tsx ausente após instalar a plataforma'
+          [ -f distribution.yaml ] \
+            || fail 'distribution.yaml ausente no ref chamador'
+          .release-platform/node_modules/.bin/tsx \
+            .release-platform/cli/release-platform.ts \
+            product validate distribution.yaml --repo .
+
+      - name: Registrar trava de preparação
+        id: trava
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          VERSION: ${{ inputs.version }}
+          PLATFORM_REF: ${{ inputs['platform-ref'] }}
+        run: |
+          set -euo pipefail
+          case "${PRODUCT_RELEASE_EXECUTION:-}" in
+            locked|open) ;;
+            *)
+              printf 'product-release: trava de preparação inválida: %s\n' \
+                "${PRODUCT_RELEASE_EXECUTION:-}" >&2
+              exit 1
+              ;;
+          esac
+          printf 'execution=%s\n' "$PRODUCT_RELEASE_EXECUTION" >> "$GITHUB_OUTPUT"
+          {
+            echo '## Guarda do release — contrato validado'
+            echo ''
+            echo "- ref chamador: \`$GITHUB_REF\`"
+            echo "- versão: \`$VERSION\`"
+            echo "- plataforma: \`$PLATFORM_REF\`"
+            echo "- trava de execução: \`$PRODUCT_RELEASE_EXECUTION\`"
+            echo ''
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Negar execução real nesta preparação
+        if: steps.trava.outputs.execution != 'open'
+        run: |
+          set -euo pipefail
+          {
+            echo '## Nenhum efeito nesta preparação'
+            echo ''
+            echo 'O contrato do produto foi validado no ref QA, mas a execução'
+            echo 'real do candidato está travada por constante deste workflow.'
+            echo 'Nenhum candidato foi registrado e nenhum artefato foi armazenado.'
+            echo ''
+            echo 'A trava não é configurável por input, secret, var ou environment.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf '::error::candidate bloqueado pela trava de preparação (PRODUCT_RELEASE_EXECUTION=locked): o chamador está pronto, mas nenhum candidate real é registrado neste marco; a ligação será aberta no corte revisado\n' >&2
+          exit 1
+
+  # Ligação candidata já declarada, por chamada local: o stack-candidate.yml
+  # usado é o da mesma revisão deste arquivo. Continua inalcançável enquanto a
+  # constante da trava não for aberta no corte, e exige a fase candidate.
+  candidate:
+    name: Candidate de stack (QA) — ligação dependente da guarda
+    needs: guard
+    if: needs.guard.outputs.execution == 'open' && inputs.phase == 'candidate'
+    uses: ./.github/workflows/stack-candidate.yml
+    with:
+      version: ${{ inputs.version }}
+      image: ${{ inputs.image }}
+      based-on: ${{ inputs['based-on'] }}
+      platform-ref: ${{ inputs['platform-ref'] }}
+    secrets:
+      releases-credential: ${{ secrets.releases-credential }}
