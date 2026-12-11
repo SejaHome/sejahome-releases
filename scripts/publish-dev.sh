@@ -13,6 +13,13 @@
 # `plan` descreve repositório, serviço e arquivos; `identity` compõe o metadado
 # instalado; `public` projeta a identidade pública mínima e `install` grava o
 # metadado definitivo depois de health e mounts.
+#
+# Depois de aplicar e comprovar a publicação, a referência DEV (`devReference`)
+# é reconciliada com a última publicação oficial por
+# `scripts/sync-dev-reference.sh`, sob o mesmo lock do destino e logo após
+# liberá-lo. A etapa é somente metadado e não bloqueante: sem credencial, com
+# lock ocupado ou rede indisponível, a publicação continua válida e a
+# referência pode ser sincronizada depois pelo mesmo script.
 set -euo pipefail
 
 platform_dir=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -494,3 +501,12 @@ helper_run install "$staged_version" "$config_dir/version.json" || die 'falha ao
 log "metadado DEV: $config_dir/version.json"
 
 log "ok: $repository/$service (healthcheck=$status, imagem=$image)"
+
+# A publicação está aplicada e comprovada. O lock do destino é liberado para
+# que o sync adquira o MESMO lock por uma abertura nova: flock não é reentrante
+# entre descritores, então o wrapper veria o lock ocupado pelo próprio processo.
+# A sincronização é somente metadado e nunca falha a publicação; uma pendência
+# (credencial, rede ou lock) é recuperável reexecutando o script.
+exec 9>&-
+"$platform_dir/scripts/sync-dev-reference.sh" --repo "$repo_dir" --config "$config_dir" \
+  || log 'aviso: referência DEV pendente; reexecute scripts/sync-dev-reference.sh depois'
