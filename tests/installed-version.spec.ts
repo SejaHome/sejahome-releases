@@ -31,6 +31,8 @@ const COMMIT = 'a'.repeat(40);
 const REFERENCE_COMMIT = 'b'.repeat(40);
 const DIGEST = `sha256:${'c'.repeat(64)}`;
 const REFERENCE_DIGEST = `sha256:${'d'.repeat(64)}`;
+const REFERENCE_RECORD = `sha256:${'7'.repeat(64)}`;
+const REFERENCE_REVISION = 3;
 const INSTALLED_AT = '2026-12-09T12:00:00Z';
 
 const cleanups: string[] = [];
@@ -104,6 +106,66 @@ test('valida a identidade DEV CalVer e deriva o rótulo sem duplicar +dev', () =
     version: '2026.12.03',
   });
   assert.equal(formatInstalledLabel(prodValue, 'AYHA'), 'AYHA 2026.12.03');
+});
+
+test('devReference legado sem revision e record continua aceito', () => {
+  const legacy = validateInstalledVersion(dev());
+  assert.equal(legacy.devReference?.revision, undefined);
+  assert.equal(legacy.devReference?.record, undefined);
+  assert.equal(formatInstalledLabel(legacy, 'AYHA'), 'AYHA-DEV 2026.12.09+dev');
+});
+
+test('devReference aceita revision e record opcionais juntos e os preserva', () => {
+  const linked = validateInstalledVersion({
+    ...dev(),
+    devReference: {
+      version: '2026.12.03-rc08',
+      commit: REFERENCE_COMMIT,
+      artifacts: [{ name: 'oci', digest: REFERENCE_DIGEST }],
+      revision: REFERENCE_REVISION,
+      record: REFERENCE_RECORD,
+    },
+  });
+  assert.equal(linked.devReference?.revision, REFERENCE_REVISION);
+  assert.equal(linked.devReference?.record, REFERENCE_RECORD);
+  assert.deepEqual(
+    publicInstalledVersion(linked),
+    publicInstalledVersion(validateInstalledVersion(dev())),
+    'projeção pública permanece sem revision e record',
+  );
+
+  const dir = tempDir();
+  const file = fileIn(dir);
+  writeInstalledVersion(file, linked);
+  const reread = readInstalledVersion(file);
+  assert.equal(reread.devReference?.revision, REFERENCE_REVISION);
+  assert.equal(reread.devReference?.record, REFERENCE_RECORD);
+  assertTempFree(file);
+});
+
+test('devReference recusa presença parcial e valores inválidos de revision e record', () => {
+  const reference: DevReference = {
+    version: '2026.12.03-rc08',
+    commit: REFERENCE_COMMIT,
+    artifacts: [{ name: 'oci', digest: REFERENCE_DIGEST }],
+  };
+  const invalid: unknown[] = [
+    { ...dev(), devReference: { ...reference, revision: REFERENCE_REVISION } },
+    { ...dev(), devReference: { ...reference, record: REFERENCE_RECORD } },
+    { ...dev(), devReference: { ...reference, revision: 0, record: REFERENCE_RECORD } },
+    { ...dev(), devReference: { ...reference, revision: -1, record: REFERENCE_RECORD } },
+    { ...dev(), devReference: { ...reference, revision: 1.5, record: REFERENCE_RECORD } },
+    { ...dev(), devReference: { ...reference, revision: 1, record: 'sha256:abc' } },
+    { ...dev(), devReference: { ...reference, revision: 1, record: `sha256:${'A'.repeat(64)}` } },
+  ];
+
+  for (const value of invalid) {
+    assert.throws(
+      () => validateInstalledVersion(value),
+      (error: unknown) => error instanceof InstalledVersionError,
+      JSON.stringify(value),
+    );
+  }
 });
 
 test('projeção pública é estável e não expõe digests, caminhos ou instalação', () => {

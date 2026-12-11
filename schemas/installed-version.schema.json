@@ -110,6 +110,10 @@
       },
       "uniqueItems": true
     },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
     "devReference": {
       "type": "object",
       "additionalProperties": false,
@@ -122,7 +126,13 @@
           ]
         },
         "commit": { "$ref": "#/$defs/commit" },
-        "artifacts": { "$ref": "#/$defs/artifacts" }
+        "artifacts": { "$ref": "#/$defs/artifacts" },
+        "revision": { "$ref": "#/$defs/revision" },
+        "record": { "$ref": "#/$defs/digest" }
+      },
+      "dependentRequired": {
+        "revision": ["record"],
+        "record": ["revision"]
       }
     },
     "utcTimestamp": {

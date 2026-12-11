@@ -49,11 +49,19 @@ export type InstalledArtifact = {
 /**
  * Última release oficial conhecida pelo DEV. `version` é a base oficial, sem
  * `+dev`; `null` significa que ainda não há oficial.
+ *
+ * `revision` e `record` são opcionais e sempre aparecem juntos: identificam a
+ * revisão do histórico oficial e o digest do registro correspondente. Um
+ * `devReference` legado, anterior a esses campos, continua aceito sem eles.
  */
 export type DevReference = {
   readonly version: string | null;
   readonly commit: string;
   readonly artifacts: readonly InstalledArtifact[];
+  /** Revisão do histórico oficial; presente somente junto de `record`. */
+  readonly revision?: number;
+  /** Digest sha256 do registro do histórico; presente somente junto de `revision`. */
+  readonly record?: string;
 };
 
 export type InstalledVersion = {
@@ -91,6 +99,9 @@ const validateSchema: ValidateFunction = ajv.compile(
 
 /** CalVer local da identidade DEV: `YYYY.MM.DD+dev`. */
 const DEV_VERSION_PATTERN = /^[0-9]{4}\.(0[1-9]|1[0-2])\.(0[1-9]|[1-9][0-9])\+dev$/;
+
+/** Digest completo sha256 usado por artefatos e pelo registro do histórico. */
+const SHA256_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
 /** Indica se `version` é uma versão local DEV no formato `YYYY.MM.DD+dev`. */
 export function isDevVersion(version: string): boolean {
@@ -137,6 +148,9 @@ export function validateInstalledVersion(
       issues.push(
         'environment dev exige versão local YYYY.MM.DD+dev (ou null apenas antes da inicialização)',
       );
+    }
+    if (value.devReference != null) {
+      validateDevReference(value.devReference, issues);
     }
   } else {
     if (value.version === null) {
@@ -290,6 +304,31 @@ export function formatInstalledLabel(value: InstalledVersion, product: string): 
     ]);
   }
   return value.environment === 'qa' ? `${name}-QA ${value.version}` : `${name} ${value.version}`;
+}
+
+/**
+ * Valida a vinculação opcional de `revision` e `record` na referência DEV.
+ * Legado sem ambos continua válido; presença parcial é inválida; quando
+ * presentes, a revisão é inteira positiva e o registro é digest sha256.
+ */
+function validateDevReference(reference: DevReference, issues: string[]): void {
+  const hasRevision = reference.revision !== undefined;
+  const hasRecord = reference.record !== undefined;
+  if (hasRevision !== hasRecord) {
+    issues.push('devReference exige revision e record juntos ou ambos ausentes');
+    return;
+  }
+  if (!hasRevision) return;
+  if (
+    typeof reference.revision !== 'number'
+    || !Number.isInteger(reference.revision)
+    || reference.revision < 1
+  ) {
+    issues.push('devReference.revision exige inteiro maior ou igual a 1');
+  }
+  if (typeof reference.record !== 'string' || !SHA256_DIGEST_PATTERN.test(reference.record)) {
+    issues.push('devReference.record exige digest sha256 de 64 hexadecimais minúsculos');
+  }
 }
 
 function formatErrors(errors: readonly ErrorObject[] | null | undefined): string[] {
