@@ -13,10 +13,11 @@
  * `SEJAHOME_RELEASES_CREDENTIAL`, exclusivamente, e é interpretada pelo
  * `parseCredential` já usado pelo candidato QA.
  *
- * A saída é um JSON sem segredo com a decisão (`resolution` e `runtimeBasis`).
- * Em MAIN, um merge cujo commit difere do `sourceCommit` do candidate é
- * recusado: o head nunca é selecionado e nenhuma equivalência entre commits é
- * presumida.
+ * A saída é um JSON sem segredo com a decisão (`resolution` e `runtimeBasis`),
+ * preservando o commit auditado e o `sourceCommit` efetivamente resolvido. Em
+ * MAIN automática, um merge cujo SHA difere do `sourceCommit` do candidate é
+ * resolvido por ancestralidade e igualdade de árvore no Git local; o head nunca
+ * é selecionado e a ausência de prova falha fechada.
  */
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -36,7 +37,10 @@ import {
   type ConditionalStore,
   type HistoryRecord,
 } from '../src/history.js';
-import { planFromHistory } from '../src/plan-from-history.js';
+import {
+  MainSourceSelectionError,
+  selectMainSourceCommit,
+} from '../src/main-source-selection.js';
 import { readIdentity } from '../src/product.js';
 import { rcManifestKey } from '../src/rc-manifest.js';
 import {
@@ -45,6 +49,7 @@ import {
 } from '../src/runtime-basis.js';
 import {
   StandardResolutionError,
+  resolveStandard,
   type StandardRef,
   type StandardResolution,
 } from '../src/standard-resolution.js';
@@ -80,8 +85,9 @@ Opções:
 Não grava, não publica, não promove e não aplica. Em replay de candidate
 existente, base e imagem vêm do histórico e do manifesto RC lido pela chave
 \`manifests/<produto>/<versão>/release.yaml\`; --based-on/--image são recusados.
-Em MAIN, commit diferente do sourceCommit do candidate é recusado até prova de
-contexto; o head do histórico nunca é escolhido implicitamente.
+Em MAIN automática (sem --candidate-digest), commit diferente do sourceCommit
+do candidate exige ancestralidade e igualdade de árvore no Git local; o head do
+histórico nunca é escolhido implicitamente.
 `;
 
 const OPTIONS = {
@@ -109,6 +115,8 @@ export type PlanStandardReleaseInput = {
   /** Produto do `distribution.yaml`; também é o dono do histórico. */
   readonly product: string;
   readonly ref: StandardRef;
+  /** Checkout local; na MAIN automática prova ancestralidade e árvore. */
+  readonly repo: string;
   /** Commit completo de origem, 40 hex minúsculos. */
   readonly commit: string;
   /** `YYYY-MM-DD` UTC ou `Date` normalizada em UTC. */
@@ -131,6 +139,10 @@ export type PlanStandardReleaseDeps = {
 export type PlanStandardReleaseResult = {
   readonly resolution: StandardResolution;
   readonly runtimeBasis: RuntimeBasis;
+  /** SHA auditado recebido na entrada (pode ser o commit de merge). */
+  readonly auditedCommit: string;
+  /** Commit de origem do candidate efetivamente resolvido. */
+  readonly sourceCommit: string;
 };
 
 function required(value: string | undefined, name: string): string {
@@ -185,14 +197,41 @@ async function readRcManifest(
 
 /**
  * Resolve a decisão standard e a base de runtime sem efeitos externos.
- * `planFromHistory` já verifica a cadeia; a mesma cadeia é rematerializada no
- * formato de `HistoryRecord[]` exigido por `resolveRuntimeBasis`.
+ * A cadeia é verificada uma única vez e materializada no formato exigido por
+ * `resolveStandard`/`resolveRuntimeBasis`; na MAIN automática o helper de
+ * seleção usa esses mesmos registros já verificados.
  */
 export async function planStandardRelease(
   input: PlanStandardReleaseInput,
   deps: PlanStandardReleaseDeps,
 ): Promise<PlanStandardReleaseResult> {
   const store = new HistoryStore(deps.transport, input.product);
+  const events = await store.verify();
+  const records: HistoryRecord[] = events.map((event) => ({
+    digest: digestOf(event),
+    event,
+  }));
+
+  // MAIN automática: sem digest explícito, o merge pode ter SHA distinto do
+  // sourceCommit. A escolha continua sobre a cadeia verificada e nunca usa o
+  // head; qualquer dúvida falha fechada antes da resolução.
+  let resolutionCommit = input.commit;
+  if (input.ref === 'main' && input.candidateDigest === undefined) {
+    try {
+      const selection = selectMainSourceCommit({
+        repo: input.repo,
+        commit: input.commit,
+        records,
+      });
+      resolutionCommit = selection.sourceCommit;
+    } catch (error) {
+      if (error instanceof MainSourceSelectionError) {
+        throw new PlanStandardReleaseError(error.message);
+      }
+      throw error;
+    }
+  }
+
   const overrides = {
     ...(input.version === undefined ? {} : { version: input.version }),
     ...(input.candidateDigest === undefined
@@ -202,11 +241,12 @@ export async function planStandardRelease(
 
   let resolution: StandardResolution;
   try {
-    resolution = await planFromHistory(store, {
+    resolution = resolveStandard({
       product: input.product,
       ref: input.ref,
-      commit: input.commit,
+      commit: resolutionCommit,
       date: input.date,
+      records,
       ...(Object.keys(overrides).length === 0 ? {} : { overrides }),
     });
   } catch (error) {
@@ -217,18 +257,11 @@ export async function planStandardRelease(
     ) {
       throw new PlanStandardReleaseError(
         `${error.message}; em MAIN o head não é selecionado e commit distinto `
-          + 'do sourceCommit do candidate exige prova de contexto (merge não é '
-          + 'assumido equivalente)',
+          + 'do sourceCommit do candidate exige ancestralidade e árvore idêntica',
       );
     }
     throw error;
   }
-
-  const events = await store.verify();
-  const records: HistoryRecord[] = events.map((event) => ({
-    digest: digestOf(event),
-    event,
-  }));
 
   const hasCandidate = resolution.candidateDigest !== null;
   if (hasCandidate && (input.basedOn !== undefined || input.image !== undefined)) {
@@ -261,7 +294,12 @@ export async function planStandardRelease(
         }),
   });
 
-  return { resolution, runtimeBasis };
+  return {
+    resolution,
+    runtimeBasis,
+    auditedCommit: input.commit,
+    sourceCommit: resolution.sourceCommit,
+  };
 }
 
 /** Ambiente do processo, isolado para o teste poder controlar as fontes. */
@@ -305,6 +343,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     {
       product,
       ref,
+      repo,
       commit,
       date: values.date ?? new Date(),
       ...(values.version === undefined ? {} : { version: values.version }),
